@@ -2,7 +2,14 @@
 
 import { buildDynamicBonds } from "./bonds.js";
 import { FrameCache } from "./cache.js";
-import { OrbitCamera } from "./camera.js";
+import { OrbitCamera, pickAtomFromScene } from "./camera.js";
+import {
+  BondMonitor,
+  evaluateMonitoredBonds,
+  formatAtomIdLabel,
+  formatReplicaBadge,
+  formatReplicaTag,
+} from "./measurements.js";
 import {
   buildBoxWireframeSegments,
   buildSceneAtoms,
@@ -16,7 +23,10 @@ import {
   createSpeciesConfigMap,
   ensureSpeciesInConfig,
   hexToRgb01,
+  loadPrefs,
   naturalSortSpecies,
+  resetPresetStyleInPrefs,
+  savePrefs,
 } from "./presets.js";
 import { MolecularRenderer } from "./renderer.js";
 
@@ -28,6 +38,8 @@ const ui = {
   metaAtoms: el("metaAtoms"),
   statusBadge: el("statusBadge"),
   metaPerf: el("metaPerf"),
+  btnLabels: el("btnLabels"),
+  btnMeasureTop: el("btnMeasureTop"),
   btnDepthCue: el("btnDepthCue"),
   btnTheme: el("btnTheme"),
   btnResetCam: el("btnResetCam"),
@@ -35,6 +47,7 @@ const ui = {
   sidebar: el("sidebar"),
   viewport: el("viewport"),
   canvas: el("glCanvas"),
+  labelOverlay: el("labelOverlay"),
   banner: el("banner"),
   fatalError: el("fatalError"),
   lblX: el("lblX"),
@@ -51,6 +64,10 @@ const ui = {
   bondRadiusRange: el("bondRadiusRange"),
   bondRadiusNum: el("bondRadiusNum"),
   bondStats: el("bondStats"),
+  nearClipRange: el("nearClipRange"),
+  nearClipNum: el("nearClipNum"),
+  btnNearClipReset: el("btnNearClipReset"),
+  btnResetStyle: el("btnResetStyle"),
   chkBox: el("chkBox"),
 
   pbcNote: el("pbcNote"),
@@ -74,6 +91,13 @@ const ui = {
   btnScReset: el("btnScReset"),
   replicaStats: el("replicaStats"),
 
+  btnMeasure: el("btnMeasure"),
+  btnClearBonds: el("btnClearBonds"),
+  measureHint: el("measureHint"),
+  monitoredBondsEmpty: el("monitoredBondsEmpty"),
+  monitoredBondsTable: el("monitoredBondsTable"),
+  monitoredBondsList: el("monitoredBondsList"),
+
   speciesList: el("speciesList"),
 
   btnFirst: el("btnFirst"),
@@ -90,6 +114,7 @@ const ui = {
   readoutAtoms: el("readoutAtoms"),
   selectionReadout: el("selectionReadout"),
   btnFocusAtom: el("btnFocusAtom"),
+  btnAddBondFromSel: el("btnAddBondFromSel"),
   strideInput: el("strideInput"),
   fpsInput: el("fpsInput"),
   loopMode: el("loopMode"),
@@ -105,6 +130,7 @@ const state = {
   currentIdx: 0,
   nFrames: 0,
 
+  prefs: loadPrefs(),
   presetId: "vmdrc",
   speciesConfig: new Map(),
   knownSpecies: new Set(),
@@ -112,9 +138,13 @@ const state = {
   vdwRadius: PRESETS.vmdrc.vdwRadius,
   bondCutoff: PRESETS.vmdrc.bondCutoff,
   bondRadius: PRESETS.vmdrc.bondRadius,
+  nearClip: 0.1,
   showVdw: PRESETS.vmdrc.showVdw,
   showBonds: PRESETS.vmdrc.showBonds,
   showBox: true,
+  showLabels: true,
+  theme: "dark",
+  depthCue: false,
 
   wrap: false,
   dimImages: true,
@@ -122,6 +152,11 @@ const state = {
   supercell: { aMin: 0, aMax: 0, bMin: 0, bMax: 0, cMin: 0, cMax: 0 },
   lastSceneAtoms: null,
   selectedAtom: null,
+
+  bondMonitor: new BondMonitor(),
+  lastEvalBonds: { entries: [], lineSegments: new Float32Array(0) },
+  measureMode: false,
+  pendingEndpointA: null,
 
   // Playback
   playDir: 0, // -1 rev, 0 paused, +1 fwd
@@ -191,19 +226,92 @@ function updatePerfReadout() {
   }
 }
 
+function persistPrefs() {
+  state.prefs.presetId = state.presetId;
+  state.prefs.theme = state.theme;
+  state.prefs.depthCue = state.depthCue;
+  state.prefs.showCell = state.showBox;
+  state.prefs.dimImages = state.dimImages;
+  state.prefs.showLabels = state.showLabels;
+  state.prefs.showVdw = state.showVdw;
+  state.prefs.vdwRadius = state.vdwRadius;
+  state.prefs.showBonds = state.showBonds;
+  state.prefs.bondCutoff = state.bondCutoff;
+  state.prefs.bondRadius = state.bondRadius;
+  state.prefs.nearClip = state.nearClip;
+  savePrefs(state.prefs);
+}
+
+function recordSpeciesOverride(label, cfg) {
+  if (!state.prefs.speciesOverrides) {
+    state.prefs.speciesOverrides = { vmdrc: {}, cpk: {} };
+  }
+  if (!state.prefs.speciesOverrides[state.presetId]) {
+    state.prefs.speciesOverrides[state.presetId] = {};
+  }
+  state.prefs.speciesOverrides[state.presetId][label] = {
+    color: cfg.color,
+    radiusScale: cfg.radiusScale,
+    visible: cfg.visible,
+  };
+  savePrefs(state.prefs);
+}
+
+function applyPrefsToState(prefs) {
+  state.presetId = prefs.presetId;
+  state.theme = prefs.theme;
+  state.depthCue = prefs.depthCue;
+  state.showBox = prefs.showCell;
+  state.dimImages = prefs.dimImages;
+  state.showLabels = prefs.showLabels;
+  state.showVdw = prefs.showVdw;
+  state.vdwRadius = prefs.vdwRadius;
+  state.showBonds = prefs.showBonds;
+  state.bondCutoff = prefs.bondCutoff;
+  state.bondRadius = prefs.bondRadius;
+  state.nearClip = prefs.nearClip;
+  state.camera.setNearClip(state.nearClip);
+  if (state.renderer) {
+    state.renderer.depthCue = state.depthCue;
+    state.renderer.setLightTheme(state.theme === "light");
+  }
+}
+
+function syncStyleControls() {
+  ui.presetSelect.value = state.presetId;
+  ui.chkVdw.checked = state.showVdw;
+  ui.vdwRadiusRange.value = String(state.vdwRadius);
+  ui.vdwRadiusNum.value = state.vdwRadius.toFixed(2);
+  ui.chkBonds.checked = state.showBonds;
+  ui.bondCutoffRange.value = String(state.bondCutoff);
+  ui.bondCutoffNum.value = state.bondCutoff.toFixed(2);
+  ui.bondRadiusRange.value = String(state.bondRadius);
+  ui.bondRadiusNum.value = state.bondRadius.toFixed(2);
+  ui.nearClipRange.value = String(state.nearClip);
+  ui.nearClipNum.value = state.nearClip.toFixed(2);
+  ui.chkBox.checked = state.showBox;
+  ui.chkDimImages.checked = state.dimImages;
+  ui.btnDepthCue.textContent = `DepthCue: ${state.depthCue ? "On" : "Off"}`;
+  ui.btnTheme.textContent = `Theme: ${state.theme === "light" ? "Light" : "Dark"}`;
+  ui.btnLabels.textContent = `Labels: ${state.showLabels ? "On" : "Off"}`;
+  ui.btnLabels.classList.toggle("active", state.showLabels);
+}
+
 function updateSelectionReadout() {
   const sel = state.selectedAtom;
   if (!sel) {
     ui.selectionReadout.textContent = "Sel: none (click atom)";
     ui.btnFocusAtom.disabled = true;
+    ui.btnAddBondFromSel.disabled = true;
     if (state.renderer) state.renderer.uploadSelectionMarker(null, 0);
     return;
   }
   const [x, y, z] = sel.position;
-  const [ia, ib, ic] = sel.replica;
-  const repTag = ia !== 0 || ib !== 0 || ic !== 0 ? ` [${ia},${ib},${ic}]` : "";
-  ui.selectionReadout.textContent = `Sel: id=${sel.atomId} ${sel.species}${repTag} (${x.toFixed(2)}, ${y.toFixed(2)}, ${z.toFixed(2)})`;
+  const idLabel = formatAtomIdLabel(sel);
+  const badge = formatReplicaBadge(sel.replica);
+  ui.selectionReadout.textContent = `Sel: ${idLabel} (${sel.species}) | ${badge} | (${x.toFixed(2)}, ${y.toFixed(2)}, ${z.toFixed(2)})`;
   ui.btnFocusAtom.disabled = false;
+  ui.btnAddBondFromSel.disabled = false;
   if (state.renderer) {
     state.renderer.uploadSelectionMarker(sel.position, sel.radius);
   }
@@ -216,14 +324,19 @@ function syncSelectionFromScene(sceneAtoms, frame) {
     return;
   }
   const [ta, tb, tc] = sel.replica;
+  const matchById = sel.hasAtomIds && sceneAtoms.hasAtomIds;
   for (let i = 0; i < sceneAtoms.count; i++) {
-    if (sceneAtoms.sourceIndex[i] !== sel.sourceIndex) continue;
+    const isMatch = matchById
+      ? sceneAtoms.atomId[i] === sel.atomId
+      : sceneAtoms.sourceIndex[i] === sel.sourceIndex;
+    if (!isMatch) continue;
     const i3 = i * 3;
     if (
       sceneAtoms.replicaShift[i3] === ta &&
       sceneAtoms.replicaShift[i3 + 1] === tb &&
       sceneAtoms.replicaShift[i3 + 2] === tc
     ) {
+      sel.sourceIndex = sceneAtoms.sourceIndex[i];
       sel.position = [
         sceneAtoms.positions[i3],
         sceneAtoms.positions[i3 + 1],
@@ -236,9 +349,168 @@ function syncSelectionFromScene(sceneAtoms, frame) {
       return;
     }
   }
-  // Atom hidden or replica removed from supercell
+  // Atom hidden, absent in variable-N frame, or replica removed from supercell
   state.selectedAtom = null;
   updateSelectionReadout();
+}
+
+function setMeasureMode(enabled, initialA = null, customHint = null) {
+  state.measureMode = Boolean(enabled);
+  state.pendingEndpointA = state.measureMode && initialA ? { ...initialA } : null;
+  ui.canvas.classList.toggle("measuring", state.measureMode);
+  ui.btnMeasure.classList.toggle("active", state.measureMode);
+  ui.btnMeasureTop.classList.toggle("active", state.measureMode);
+  if (!state.measureMode) {
+    ui.measureHint.classList.add("hidden");
+    ui.measureHint.classList.remove("warn");
+  } else {
+    ui.measureHint.classList.remove("hidden");
+    ui.measureHint.classList.remove("warn");
+    if (customHint) {
+      ui.measureHint.textContent = customHint;
+    } else if (state.pendingEndpointA) {
+      const a = state.pendingEndpointA;
+      ui.measureHint.textContent = `A = ${formatAtomIdLabel(a)} (${a.species}) ${formatReplicaTag(a.replica)}. Click atom B (Esc to cancel).`;
+    } else {
+      ui.measureHint.textContent = "Measure mode: click atom A, then atom B (Esc/M to exit).";
+    }
+  }
+  state.needsRender = true;
+}
+
+function setMeasureNotice(text, isWarn = false) {
+  ui.measureHint.textContent = text;
+  ui.measureHint.classList.remove("hidden");
+  ui.measureHint.classList.toggle("warn", isWarn);
+}
+
+function renderMonitoredBondsTable(evaluated) {
+  const entries = evaluated.entries;
+  if (entries.length === 0) {
+    ui.monitoredBondsEmpty.classList.remove("hidden");
+    ui.monitoredBondsTable.classList.add("hidden");
+    ui.monitoredBondsList.innerHTML = "";
+    return;
+  }
+  ui.monitoredBondsEmpty.classList.add("hidden");
+  ui.monitoredBondsTable.classList.remove("hidden");
+  ui.monitoredBondsList.innerHTML = "";
+
+  const makeEndpointSpan = (ep) => {
+    const wrap = document.createElement("span");
+    const cfg = state.speciesConfig.get(ep.speciesLabel);
+    const dot = document.createElement("span");
+    dot.className = "sp-dot";
+    dot.style.backgroundColor = cfg ? cfg.color : "#adb5bd";
+    const text = document.createTextNode(formatAtomIdLabel(ep));
+    wrap.append(dot, text);
+    const tag = formatReplicaTag(ep.replicaShift);
+    if (tag) {
+      const rep = document.createElement("span");
+      rep.className = "rep-mini";
+      rep.textContent = tag;
+      wrap.append(document.createTextNode(" "), rep);
+    }
+    return wrap;
+  };
+
+  for (const item of entries) {
+    const tr = document.createElement("tr");
+
+    const tdPair = document.createElement("td");
+    tdPair.append(
+      makeEndpointSpan(item.bond.a),
+      document.createTextNode(" \u2014 "),
+      makeEndpointSpan(item.bond.b),
+    );
+
+    const tdDist = document.createElement("td");
+    tdDist.className = "dist-col";
+    tdDist.textContent = item.valid ? `${item.distance.toFixed(2)} \u00c5` : "\u2014";
+
+    const tdAct = document.createElement("td");
+    tdAct.className = "act-col";
+    const rmBtn = document.createElement("button");
+    rmBtn.type = "button";
+    rmBtn.className = "rm-bond-btn";
+    rmBtn.title = "Remove monitored bond";
+    rmBtn.textContent = "\u00d7";
+    rmBtn.addEventListener("click", () => {
+      state.bondMonitor.removeBond(item.bond.id);
+      refreshMeasurements();
+      state.needsRender = true;
+    });
+    tdAct.appendChild(rmBtn);
+
+    tr.append(tdPair, tdDist, tdAct);
+    ui.monitoredBondsList.appendChild(tr);
+  }
+}
+
+function refreshMeasurements() {
+  const frame = state.currentFrame;
+  const bonds = state.bondMonitor.list();
+  if (!frame || bonds.length === 0) {
+    state.lastEvalBonds = { entries: [], lineSegments: new Float32Array(0) };
+    if (state.renderer) state.renderer.uploadMeasurementLines(state.lastEvalBonds.lineSegments);
+    renderMonitoredBondsTable(state.lastEvalBonds);
+    return;
+  }
+  const boxOk = isBoxValid(frame);
+  const evaluated = evaluateMonitoredBonds(bonds, frame, {
+    wrap: state.wrap && boxOk,
+    shift: boxOk ? state.shift : [0, 0, 0],
+  });
+  state.lastEvalBonds = evaluated;
+  if (state.renderer) {
+    state.renderer.uploadMeasurementLines(evaluated.lineSegments);
+  }
+  renderMonitoredBondsTable(evaluated);
+}
+
+function updateLabelOverlay() {
+  const overlay = ui.labelOverlay;
+  if (!state.showLabels || !state.renderer) {
+    overlay.innerHTML = "";
+    return;
+  }
+  const rect = ui.canvas.getBoundingClientRect();
+  const w = rect.width;
+  const h = rect.height;
+  if (w <= 0 || h <= 0) return;
+  const aspect = w / h;
+
+  const frag = document.createDocumentFragment();
+  const addTag = (point, text, cls) => {
+    const p = state.camera.projectWorldPoint(point, aspect, w, h);
+    if (!p.visible || !p.inFrame) return;
+    const tag = document.createElement("span");
+    tag.className = `overlay-tag ${cls}`;
+    tag.textContent = text;
+    tag.style.left = `${p.x.toFixed(1)}px`;
+    tag.style.top = `${p.y.toFixed(1)}px`;
+    frag.appendChild(tag);
+  };
+
+  if (state.selectedAtom) {
+    const sel = state.selectedAtom;
+    const rep = formatReplicaTag(sel.replica);
+    const label = `${formatAtomIdLabel(sel)} (${sel.species})${rep ? ` ${rep}` : ""}`;
+    addTag(sel.position, label, "");
+  }
+
+  if (state.measureMode && state.pendingEndpointA) {
+    const pa = state.pendingEndpointA;
+    addTag(pa.position, `A: ${formatAtomIdLabel(pa)}`, "pending");
+  }
+
+  for (const item of state.lastEvalBonds.entries) {
+    if (!item.valid || !item.midpoint) continue;
+    addTag(item.midpoint, `${item.distance.toFixed(2)} \u00c5`, "bond");
+  }
+
+  overlay.innerHTML = "";
+  overlay.appendChild(frag);
 }
 
 function focusSelectedAtom() {
@@ -271,41 +543,13 @@ function pickAtomAtClientPoint(clientX, clientY) {
   const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
   const ndcY = 1 - ((clientY - rect.top) / rect.height) * 2;
   const aspect = rect.width / rect.height;
-  const { origin, dir } = state.camera.screenPointToRay(ndcX, ndcY, aspect);
+  const bestIdx = pickAtomFromScene(state.camera, sceneAtoms, ndcX, ndcY, aspect);
 
-  const ox = origin[0], oy = origin[1], oz = origin[2];
-  const dx = dir[0], dy = dir[1], dz = dir[2];
-  const pos = sceneAtoms.positions;
-  const radii = sceneAtoms.radii;
-
-  let bestIdx = -1;
-  let bestT = Infinity;
-
-  for (let i = 0; i < sceneAtoms.count; i++) {
-    const i3 = i * 3;
-    const ocX = pos[i3] - ox;
-    const ocY = pos[i3 + 1] - oy;
-    const ocZ = pos[i3 + 2] - oz;
-    const proj = ocX * dx + ocY * dy + ocZ * dz;
-    if (proj <= 0) continue;
-
-    const r = Math.max(radii[i] * 1.35, 0.25);
-    const distSq = ocX * ocX + ocY * ocY + ocZ * ocZ - proj * proj;
-    const rSq = r * r;
-    if (distSq > rSq) continue;
-
-    const t = proj - Math.sqrt(Math.max(0, rSq - distSq));
-    if (t > 0 && t < bestT) {
-      bestT = t;
-      bestIdx = i;
-    }
-  }
-
-  if (bestIdx === -1) {
-    state.selectedAtom = null;
-  } else {
+  let picked = null;
+  if (bestIdx !== -1) {
+    const pos = sceneAtoms.positions;
     const b3 = bestIdx * 3;
-    state.selectedAtom = {
+    picked = {
       sourceIndex: sceneAtoms.sourceIndex[bestIdx],
       atomId: sceneAtoms.atomId[bestIdx],
       hasAtomIds: sceneAtoms.hasAtomIds,
@@ -316,10 +560,35 @@ function pickAtomAtClientPoint(clientX, clientY) {
         sceneAtoms.replicaShift[b3 + 2],
       ],
       position: [pos[b3], pos[b3 + 1], pos[b3 + 2]],
-      radius: radii[bestIdx],
+      radius: sceneAtoms.radii[bestIdx],
     };
   }
+
+  state.selectedAtom = picked;
   updateSelectionReadout();
+
+  if (state.measureMode && picked) {
+    if (!state.pendingEndpointA) {
+      state.pendingEndpointA = picked;
+      setMeasureNotice(
+        `A = ${formatAtomIdLabel(picked)} (${picked.species}) ${formatReplicaTag(picked.replica)}. Click atom B (Esc to cancel).`,
+        false,
+      );
+    } else {
+      const res = state.bondMonitor.addBond(state.pendingEndpointA, picked);
+      if (res.added) {
+        state.pendingEndpointA = null;
+        refreshMeasurements();
+        setMeasureNotice(
+          `Added ${formatAtomIdLabel(res.bond.a)} \u2014 ${formatAtomIdLabel(res.bond.b)}. Click next atom A (Esc/M to exit).`,
+          false,
+        );
+      } else {
+        setMeasureNotice(res.reason || "Cannot add bond.", true);
+      }
+    }
+  }
+
   state.needsRender = true;
 }
 
@@ -376,6 +645,7 @@ function renderSpeciesPanel() {
     chk.title = `Toggle visibility for ${label}`;
     chk.addEventListener("change", () => {
       cfg.visible = chk.checked;
+      recordSpeciesOverride(label, cfg);
       rebuildGeometry();
     });
 
@@ -391,6 +661,7 @@ function renderSpeciesPanel() {
     color.addEventListener("input", () => {
       cfg.color = color.value;
       cfg.rgb = hexToRgb01(color.value);
+      recordSpeciesOverride(label, cfg);
       rebuildGeometry();
     });
 
@@ -408,6 +679,7 @@ function renderSpeciesPanel() {
     scale.addEventListener("input", () => {
       cfg.radiusScale = parseFloat(scale.value);
       scaleVal.textContent = `${cfg.radiusScale.toFixed(1)}x`;
+      recordSpeciesOverride(label, cfg);
       rebuildGeometry();
     });
 
@@ -467,6 +739,7 @@ function rebuildGeometry() {
     ? buildBoxWireframeSegments(frame.boxOrigin, frame.boxMatrix, sc)
     : { primary: new Float32Array(0), images: new Float32Array(0) };
   state.renderer.uploadBox(wireframe);
+  refreshMeasurements();
 
   const rep = boxOk ? countSupercellReplicas(sc) : 1;
   ui.metaAtoms.textContent =
@@ -497,7 +770,13 @@ function displayFrame(frame) {
       added = true;
     }
   }
-  const configChanged = ensureSpeciesInConfig(state.speciesConfig, frame.speciesTable, state.presetId);
+  const overrides = state.prefs.speciesOverrides?.[state.presetId] || null;
+  const configChanged = ensureSpeciesInConfig(
+    state.speciesConfig,
+    frame.speciesTable,
+    state.presetId,
+    overrides,
+  );
   if (added || configChanged) {
     renderSpeciesPanel();
   }
@@ -715,17 +994,43 @@ function bindUiControls() {
 
   ui.btnResetCam.addEventListener("click", () => fitCameraToCurrent());
 
+  ui.btnLabels.addEventListener("click", () => {
+    state.showLabels = !state.showLabels;
+    syncStyleControls();
+    persistPrefs();
+    updateLabelOverlay();
+  });
+
+  const toggleMeasure = () => setMeasureMode(!state.measureMode);
+  ui.btnMeasure.addEventListener("click", toggleMeasure);
+  ui.btnMeasureTop.addEventListener("click", toggleMeasure);
+
+  ui.btnClearBonds.addEventListener("click", () => {
+    state.bondMonitor.clear();
+    refreshMeasurements();
+    state.needsRender = true;
+  });
+
+  ui.btnAddBondFromSel.addEventListener("click", () => {
+    if (!state.selectedAtom) return;
+    setMeasureMode(true, state.selectedAtom);
+  });
+
   ui.btnDepthCue.addEventListener("click", () => {
     if (!state.renderer) return;
-    state.renderer.depthCue = !state.renderer.depthCue;
-    ui.btnDepthCue.textContent = `DepthCue: ${state.renderer.depthCue ? "On" : "Off"}`;
+    state.depthCue = !state.depthCue;
+    state.renderer.depthCue = state.depthCue;
+    syncStyleControls();
+    persistPrefs();
     state.needsRender = true;
   });
 
   ui.btnTheme.addEventListener("click", () => {
     if (!state.renderer) return;
-    state.renderer.setLightTheme(!state.renderer.isLightTheme);
-    ui.btnTheme.textContent = `Theme: ${state.renderer.isLightTheme ? "Light" : "Dark"}`;
+    state.theme = state.theme === "light" ? "dark" : "light";
+    state.renderer.setLightTheme(state.theme === "light");
+    syncStyleControls();
+    persistPrefs();
     state.needsRender = true;
   });
 
@@ -738,48 +1043,70 @@ function bindUiControls() {
     state.bondRadius = preset.bondRadius;
     state.showVdw = preset.showVdw;
     state.showBonds = preset.showBonds;
+    syncStyleControls();
+    persistPrefs();
 
-    ui.chkVdw.checked = state.showVdw;
-    ui.chkBonds.checked = state.showBonds;
-    ui.vdwRadiusRange.value = String(state.vdwRadius);
-    ui.vdwRadiusNum.value = state.vdwRadius.toFixed(2);
-    ui.bondCutoffRange.value = String(state.bondCutoff);
-    ui.bondCutoffNum.value = state.bondCutoff.toFixed(2);
-    ui.bondRadiusRange.value = String(state.bondRadius);
-    ui.bondRadiusNum.value = state.bondRadius.toFixed(2);
-
-    applyPresetToSpeciesConfig(state.speciesConfig, state.knownSpecies, state.presetId);
+    const overrides = state.prefs.speciesOverrides?.[state.presetId] || null;
+    applyPresetToSpeciesConfig(state.speciesConfig, state.knownSpecies, state.presetId, overrides);
     renderSpeciesPanel();
     rebuildGeometry();
   });
 
   ui.chkVdw.addEventListener("change", () => {
     state.showVdw = ui.chkVdw.checked;
+    persistPrefs();
     rebuildGeometry();
   });
 
   bindRangeNumberPair(ui.vdwRadiusRange, ui.vdwRadiusNum, (val) => {
     state.vdwRadius = Math.max(0.05, val);
+    persistPrefs();
     rebuildGeometry();
   });
 
   ui.chkBonds.addEventListener("change", () => {
     state.showBonds = ui.chkBonds.checked;
+    persistPrefs();
     rebuildGeometry();
   });
 
   bindRangeNumberPair(ui.bondCutoffRange, ui.bondCutoffNum, (val) => {
     state.bondCutoff = Math.max(0.1, val);
+    persistPrefs();
     rebuildGeometry();
   });
 
   bindRangeNumberPair(ui.bondRadiusRange, ui.bondRadiusNum, (val) => {
     state.bondRadius = Math.max(0.01, val);
+    persistPrefs();
+    rebuildGeometry();
+  });
+
+  bindRangeNumberPair(ui.nearClipRange, ui.nearClipNum, (val) => {
+    state.nearClip = state.camera.setNearClip(val);
+    persistPrefs();
+    state.needsRender = true;
+  });
+
+  ui.btnNearClipReset.addEventListener("click", () => {
+    state.nearClip = state.camera.setNearClip(0.1);
+    syncStyleControls();
+    persistPrefs();
+    state.needsRender = true;
+  });
+
+  ui.btnResetStyle.addEventListener("click", () => {
+    resetPresetStyleInPrefs(state.prefs, state.presetId);
+    applyPrefsToState(state.prefs);
+    syncStyleControls();
+    applyPresetToSpeciesConfig(state.speciesConfig, state.knownSpecies, state.presetId, null);
+    renderSpeciesPanel();
     rebuildGeometry();
   });
 
   ui.chkBox.addEventListener("change", () => {
     state.showBox = ui.chkBox.checked;
+    persistPrefs();
     rebuildGeometry();
   });
 
@@ -790,6 +1117,7 @@ function bindUiControls() {
 
   ui.chkDimImages.addEventListener("change", () => {
     state.dimImages = ui.chkDimImages.checked;
+    persistPrefs();
     rebuildGeometry();
   });
 
@@ -949,6 +1277,10 @@ function bindUiControls() {
       fitCameraToCurrent();
     } else if (e.key === "f" || e.key === "F") {
       focusSelectedAtom();
+    } else if (e.key === "m" || e.key === "M") {
+      setMeasureMode(!state.measureMode);
+    } else if (e.key === "Escape" && state.measureMode) {
+      setMeasureMode(false);
     }
   });
 
@@ -1007,6 +1339,7 @@ function animationLoop(now) {
     state.needsRender = false;
     const axisLabels = state.renderer.render(state.camera);
     positionAxisLabels(axisLabels);
+    updateLabelOverlay();
 
     const dt = now - state.lastRenderMs;
     state.lastRenderMs = now;
@@ -1036,6 +1369,9 @@ async function init() {
     return;
   }
 
+  applyPrefsToState(state.prefs);
+  syncStyleControls();
+
   const ro = new ResizeObserver(() => {
     if (state.renderer) {
       state.renderer.resize();
@@ -1063,7 +1399,8 @@ async function init() {
   ui.frameInput.max = String(Math.max(0, state.nFrames - 1));
 
   state.knownSpecies = new Set(info.first_frame_species || []);
-  state.speciesConfig = createSpeciesConfigMap(state.knownSpecies, state.presetId);
+  const overrides = state.prefs.speciesOverrides?.[state.presetId] || null;
+  state.speciesConfig = createSpeciesConfigMap(state.knownSpecies, state.presetId, overrides);
   renderSpeciesPanel();
 
   state.cache = new FrameCache(state.nFrames, {

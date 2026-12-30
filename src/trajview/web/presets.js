@@ -170,44 +170,203 @@ export function naturalSortSpecies(labels) {
   });
 }
 
-export function createSpeciesConfigMap(speciesList, presetId = "vmdrc") {
+export const PREFS_STORAGE_KEY = "trajview.prefs.v1";
+
+function _defaultStorage() {
+  try {
+    return typeof globalThis !== "undefined" ? globalThis.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function _clampNumber(value, fallback, min, max) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function _isHexColor(value) {
+  return typeof value === "string" && /^#[0-9a-fA-F]{6}$/.test(value);
+}
+
+function _sanitizeSpeciesOverrides(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const [label, entry] of Object.entries(raw)) {
+    if (!entry || typeof entry !== "object") continue;
+    const clean = {};
+    if (_isHexColor(entry.color)) clean.color = entry.color.toLowerCase();
+    if (Number.isFinite(Number(entry.radiusScale))) {
+      clean.radiusScale = _clampNumber(entry.radiusScale, 1.0, 0.2, 2.5);
+    }
+    if (typeof entry.visible === "boolean") clean.visible = entry.visible;
+    if (Object.keys(clean).length > 0) {
+      out[label] = clean;
+    }
+  }
+  return out;
+}
+
+export function createDefaultPrefs(presetId = "vmdrc") {
+  const pid = Object.prototype.hasOwnProperty.call(PRESETS, presetId) ? presetId : "vmdrc";
+  const preset = PRESETS[pid];
+  return {
+    presetId: pid,
+    theme: "dark",
+    depthCue: false,
+    showCell: true,
+    dimImages: true,
+    showLabels: true,
+    showVdw: preset.showVdw,
+    vdwRadius: preset.vdwRadius,
+    showBonds: preset.showBonds,
+    bondCutoff: preset.bondCutoff,
+    bondRadius: preset.bondRadius,
+    nearClip: 0.1,
+    speciesOverrides: {
+      vmdrc: {},
+      cpk: {},
+    },
+  };
+}
+
+export function loadPrefs(storage = _defaultStorage()) {
+  const defaults = createDefaultPrefs("vmdrc");
+  if (!storage || typeof storage.getItem !== "function") {
+    return defaults;
+  }
+  try {
+    const rawText = storage.getItem(PREFS_STORAGE_KEY);
+    if (!rawText) return defaults;
+    const parsed = JSON.parse(rawText);
+    if (!parsed || typeof parsed !== "object") return defaults;
+
+    const pid =
+      typeof parsed.presetId === "string" &&
+      Object.prototype.hasOwnProperty.call(PRESETS, parsed.presetId)
+        ? parsed.presetId
+        : defaults.presetId;
+    const preset = PRESETS[pid];
+
+    const rawOverrides =
+      parsed.speciesOverrides && typeof parsed.speciesOverrides === "object"
+        ? parsed.speciesOverrides
+        : {};
+
+    return {
+      presetId: pid,
+      theme: parsed.theme === "light" ? "light" : "dark",
+      depthCue: typeof parsed.depthCue === "boolean" ? parsed.depthCue : false,
+      showCell: typeof parsed.showCell === "boolean" ? parsed.showCell : true,
+      dimImages: typeof parsed.dimImages === "boolean" ? parsed.dimImages : true,
+      showLabels: typeof parsed.showLabels === "boolean" ? parsed.showLabels : true,
+      showVdw: typeof parsed.showVdw === "boolean" ? parsed.showVdw : preset.showVdw,
+      vdwRadius: _clampNumber(parsed.vdwRadius, preset.vdwRadius, 0.05, 2.5),
+      showBonds: typeof parsed.showBonds === "boolean" ? parsed.showBonds : preset.showBonds,
+      bondCutoff: _clampNumber(parsed.bondCutoff, preset.bondCutoff, 0.2, 5.0),
+      bondRadius: _clampNumber(parsed.bondRadius, preset.bondRadius, 0.01, 0.8),
+      nearClip: _clampNumber(parsed.nearClip, 0.1, 0.05, 30.0),
+      speciesOverrides: {
+        vmdrc: _sanitizeSpeciesOverrides(rawOverrides.vmdrc),
+        cpk: _sanitizeSpeciesOverrides(rawOverrides.cpk),
+      },
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+export function savePrefs(prefs, storage = _defaultStorage()) {
+  if (!storage || typeof storage.setItem !== "function") {
+    return false;
+  }
+  try {
+    storage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resetPresetStyleInPrefs(prefs, presetId, storage = _defaultStorage()) {
+  const pid = Object.prototype.hasOwnProperty.call(PRESETS, presetId) ? presetId : "vmdrc";
+  const preset = PRESETS[pid];
+  prefs.presetId = pid;
+  prefs.depthCue = false;
+  prefs.showCell = true;
+  prefs.dimImages = true;
+  prefs.showVdw = preset.showVdw;
+  prefs.vdwRadius = preset.vdwRadius;
+  prefs.showBonds = preset.showBonds;
+  prefs.bondCutoff = preset.bondCutoff;
+  prefs.bondRadius = preset.bondRadius;
+  prefs.nearClip = 0.1;
+  if (!prefs.speciesOverrides || typeof prefs.speciesOverrides !== "object") {
+    prefs.speciesOverrides = { vmdrc: {}, cpk: {} };
+  }
+  prefs.speciesOverrides[pid] = {};
+  savePrefs(prefs, storage);
+  return prefs;
+}
+
+export function createSpeciesConfigMap(speciesList, presetId = "vmdrc", overrides = null) {
   const map = new Map();
   for (const label of naturalSortSpecies(speciesList)) {
-    const color = getPresetColor(presetId, label);
+    const ov = overrides && typeof overrides[label] === "object" ? overrides[label] : null;
+    const color = ov && _isHexColor(ov.color) ? ov.color : getPresetColor(presetId, label);
+    const radiusScale =
+      ov && Number.isFinite(Number(ov.radiusScale))
+        ? _clampNumber(ov.radiusScale, 1.0, 0.2, 2.5)
+        : getDefaultRadiusScale(presetId, label);
+    const visible = ov && typeof ov.visible === "boolean" ? ov.visible : true;
     map.set(label, {
       color,
       rgb: hexToRgb01(color),
-      radiusScale: getDefaultRadiusScale(presetId, label),
-      visible: true,
+      radiusScale,
+      visible,
     });
   }
   return map;
 }
 
-export function applyPresetToSpeciesConfig(map, speciesList, presetId) {
+export function applyPresetToSpeciesConfig(map, speciesList, presetId, overrides = null) {
   for (const label of naturalSortSpecies(speciesList)) {
     const prev = map.get(label);
-    const color = getPresetColor(presetId, label);
+    const ov = overrides && typeof overrides[label] === "object" ? overrides[label] : null;
+    const color = ov && _isHexColor(ov.color) ? ov.color : getPresetColor(presetId, label);
+    const radiusScale =
+      ov && Number.isFinite(Number(ov.radiusScale))
+        ? _clampNumber(ov.radiusScale, 1.0, 0.2, 2.5)
+        : getDefaultRadiusScale(presetId, label);
+    const visible =
+      ov && typeof ov.visible === "boolean" ? ov.visible : prev ? prev.visible : true;
     map.set(label, {
       color,
       rgb: hexToRgb01(color),
-      radiusScale: getDefaultRadiusScale(presetId, label),
-      visible: prev ? prev.visible : true,
+      radiusScale,
+      visible,
     });
   }
   return map;
 }
 
-export function ensureSpeciesInConfig(map, speciesList, presetId) {
+export function ensureSpeciesInConfig(map, speciesList, presetId, overrides = null) {
   let added = false;
   for (const label of speciesList) {
     if (!map.has(label)) {
-      const color = getPresetColor(presetId, label);
+      const ov = overrides && typeof overrides[label] === "object" ? overrides[label] : null;
+      const color = ov && _isHexColor(ov.color) ? ov.color : getPresetColor(presetId, label);
+      const radiusScale =
+        ov && Number.isFinite(Number(ov.radiusScale))
+          ? _clampNumber(ov.radiusScale, 1.0, 0.2, 2.5)
+          : getDefaultRadiusScale(presetId, label);
+      const visible = ov && typeof ov.visible === "boolean" ? ov.visible : true;
       map.set(label, {
         color,
         rgb: hexToRgb01(color),
-        radiusScale: getDefaultRadiusScale(presetId, label),
-        visible: true,
+        radiusScale,
+        visible,
       });
       added = true;
     }

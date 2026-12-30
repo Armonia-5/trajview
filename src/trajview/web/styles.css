@@ -219,6 +219,151 @@ html, body {
   cursor: not-allowed;
 }
 
+.tb-btn.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+#glCanvas.measuring {
+  cursor: crosshair;
+}
+
+#glCanvas.measuring:active {
+  cursor: crosshair;
+}
+
+/* 2D projected overlay for VMD-style atom IDs and bond distances */
+#labelOverlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.overlay-tag {
+  position: absolute;
+  transform: translate(-50%, -115%);
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.3;
+  white-space: nowrap;
+  background: rgba(12, 16, 22, 0.82);
+  border: 1px solid rgba(255, 212, 59, 0.85);
+  color: #ffd43b;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
+}
+
+.overlay-tag.pending {
+  border-color: rgba(255, 146, 43, 0.9);
+  color: #ffa94d;
+}
+
+.overlay-tag.bond {
+  transform: translate(-50%, -50%);
+  border-color: rgba(56, 217, 169, 0.85);
+  color: #63e6be;
+}
+
+.section-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.section-header-row h2 {
+  margin: 0;
+}
+
+.section-actions {
+  display: flex;
+  gap: 4px;
+}
+
+.monitor-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  margin-top: 4px;
+}
+
+.monitor-table th {
+  text-align: left;
+  font-weight: 600;
+  color: var(--text-dim);
+  padding: 2px 3px;
+  border-bottom: 1px solid var(--border);
+}
+
+.monitor-table td {
+  padding: 4px 3px;
+  border-bottom: 1px solid rgba(44, 54, 69, 0.55);
+  vertical-align: middle;
+}
+
+.monitor-table td.dist-col {
+  text-align: right;
+  white-space: nowrap;
+  color: #63e6be;
+}
+
+.monitor-table td.act-col {
+  text-align: right;
+  width: 24px;
+}
+
+.sp-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1px solid rgba(0, 0, 0, 0.5);
+  vertical-align: middle;
+  margin-right: 2px;
+}
+
+.rep-mini {
+  color: var(--text-dim);
+  font-size: 10px;
+}
+
+.rm-bond-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1;
+  padding: 1px 4px;
+  border-radius: 3px;
+}
+
+.rm-bond-btn:hover {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
+.near-clip-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.near-clip-row input[type="range"] {
+  width: 68px;
+}
+
+.near-clip-row input[type="number"] {
+  width: 50px;
+}
+
 .fatal {
   position: absolute;
   inset: 24px;

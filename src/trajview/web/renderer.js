@@ -345,6 +345,7 @@ export class MolecularRenderer {
     this.primaryBoxVerts = 0;
     this.imageBoxVerts = 0;
     this.selectionVerts = 0;
+    this.measurementVerts = 0;
     this.bgColor = [17 / 255, 22 / 255, 29 / 255]; // #11161d
     this.isLightTheme = false;
     this.depthCue = false;
@@ -534,6 +535,14 @@ export class MolecularRenderer {
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
     gl.bindVertexArray(null);
+
+    this.measurementVao = gl.createVertexArray();
+    gl.bindVertexArray(this.measurementVao);
+    this.measurementBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.measurementBuf);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
   }
 
   _initAxesBuffers() {
@@ -666,6 +675,17 @@ export class MolecularRenderer {
     gl.bufferData(gl.ARRAY_BUFFER, verts, gl.DYNAMIC_DRAW);
   }
 
+  uploadMeasurementLines(segments) {
+    const gl = this.gl;
+    if (!segments || segments.length === 0) {
+      this.measurementVerts = 0;
+      return;
+    }
+    this.measurementVerts = segments.length / 3;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.measurementBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, segments, gl.DYNAMIC_DRAW);
+  }
+
   render(camera) {
     const gl = this.gl;
     gl.viewport(0, 0, this.width, this.height);
@@ -725,8 +745,12 @@ export class MolecularRenderer {
       );
     }
 
-    // Translucent line pass only for wireframe box / replica guides / selection marker
-    if ((this.showBox && (this.imageBoxVerts > 0 || this.primaryBoxVerts > 0)) || this.selectionVerts > 0) {
+    // Translucent line pass only for wireframe box / replica guides / selection marker / measurements
+    if (
+      (this.showBox && (this.imageBoxVerts > 0 || this.primaryBoxVerts > 0)) ||
+      this.selectionVerts > 0 ||
+      this.measurementVerts > 0
+    ) {
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       gl.useProgram(this.boxProg);
@@ -767,6 +791,31 @@ export class MolecularRenderer {
         );
         gl.bindVertexArray(this.selectionVao);
         gl.drawArrays(gl.LINES, 0, this.selectionVerts);
+      }
+
+      if (this.measurementVerts > 0) {
+        // High-contrast cyan-yellow lines visible both outside and inside DynamicBonds cylinders.
+        gl.bindVertexArray(this.measurementVao);
+        gl.depthMask(false);
+        gl.depthFunc(gl.GREATER);
+        gl.uniform4f(
+          this.boxLoc.uColor,
+          this.isLightTheme ? 0.0 : 0.35,
+          this.isLightTheme ? 0.58 : 0.95,
+          this.isLightTheme ? 0.72 : 0.85,
+          0.55,
+        );
+        gl.drawArrays(gl.LINES, 0, this.measurementVerts);
+        gl.depthFunc(gl.LEQUAL);
+        gl.uniform4f(
+          this.boxLoc.uColor,
+          this.isLightTheme ? 0.0 : 0.25,
+          this.isLightTheme ? 0.65 : 1.0,
+          this.isLightTheme ? 0.75 : 0.82,
+          1.0,
+        );
+        gl.drawArrays(gl.LINES, 0, this.measurementVerts);
+        gl.depthMask(true);
       }
 
       gl.disable(gl.BLEND);

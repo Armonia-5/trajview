@@ -30,6 +30,14 @@ export class OrbitCamera {
     this.minDistance = 0.5;
     this.maxDistance = 5000.0;
     this.sceneRadius = 10.0;
+    this.nearClip = 0.1;
+  }
+
+  setNearClip(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return this.nearClip;
+    this.nearClip = Math.max(0.05, Math.min(30.0, n));
+    return this.nearClip;
   }
 
   fit(center, radius) {
@@ -92,8 +100,9 @@ export class OrbitCamera {
   }
 
   getNearFar() {
-    const near = Math.max(0.05, this.distance * 0.01);
-    const far = Math.max(near + 100, this.distance + this.sceneRadius * 12);
+    const rawNear = Math.max(0.05, Math.min(30.0, Number.isFinite(this.nearClip) ? this.nearClip : 0.1));
+    const far = Math.max(rawNear + 200, this.distance * 10 + this.sceneRadius * 4);
+    const near = Math.max(0.05, Math.min(rawNear, far - 1.0));
     return { near, far };
   }
 
@@ -153,6 +162,42 @@ export class OrbitCamera {
   }
 
   /**
+   * Project a 3D world point to CSS pixel coordinates, respecting near/far clip planes.
+   */
+  projectWorldPoint(point, aspect, viewportWidth, viewportHeight) {
+    const { eye, forward } = this.getBasis();
+    const { near, far } = this.getNearFar();
+    const vx = point[0] - eye[0];
+    const vy = point[1] - eye[1];
+    const vz = point[2] - eye[2];
+    const zDepth = vx * forward[0] + vy * forward[1] + vz * forward[2];
+    if (zDepth < near || zDepth > far) {
+      return { visible: false, x: 0, y: 0, zDepth, inFrame: false };
+    }
+
+    const view = this.getViewMatrix();
+    const proj = this.getProjectionMatrix(aspect);
+    const ex = view[0] * point[0] + view[4] * point[1] + view[8] * point[2] + view[12];
+    const ey = view[1] * point[0] + view[5] * point[1] + view[9] * point[2] + view[13];
+    const ez = view[2] * point[0] + view[6] * point[1] + view[10] * point[2] + view[14];
+    const ew = view[3] * point[0] + view[7] * point[1] + view[11] * point[2] + view[15];
+
+    const cx = proj[0] * ex + proj[4] * ey + proj[8] * ez + proj[12] * ew;
+    const cy = proj[1] * ex + proj[5] * ey + proj[9] * ez + proj[13] * ew;
+    const cw = proj[3] * ex + proj[7] * ey + proj[11] * ez + proj[15] * ew;
+    if (cw <= 1e-6) {
+      return { visible: false, x: 0, y: 0, zDepth, inFrame: false };
+    }
+
+    const ndcX = cx / cw;
+    const ndcY = cy / cw;
+    const x = (ndcX * 0.5 + 0.5) * viewportWidth;
+    const y = (1 - (ndcY * 0.5 + 0.5)) * viewportHeight;
+    const inFrame = ndcX >= -1.05 && ndcX <= 1.05 && ndcY >= -1.05 && ndcY <= 1.05;
+    return { visible: true, x, y, zDepth, inFrame };
+  }
+
+  /**
    * Return column-major 4x4 perspective projection matrix.
    */
   getProjectionMatrix(aspect) {
@@ -166,4 +211,49 @@ export class OrbitCamera {
       0, 0, 2 * far * near * nf, 0,
     ]);
   }
+}
+
+/**
+ * Pick the nearest visible atom along a screen ray, ignoring atoms clipped by nearClip.
+ * @returns {number} index into sceneAtoms arrays, or -1 if no hit
+ */
+export function pickAtomFromScene(camera, sceneAtoms, ndcX, ndcY, aspect) {
+  if (!sceneAtoms || sceneAtoms.count === 0) return -1;
+  const { near } = camera.getNearFar();
+  const { eye, forward } = camera.getBasis();
+  const { origin, dir } = camera.screenPointToRay(ndcX, ndcY, aspect);
+
+  const ox = origin[0], oy = origin[1], oz = origin[2];
+  const dx = dir[0], dy = dir[1], dz = dir[2];
+  const pos = sceneAtoms.positions;
+  const radii = sceneAtoms.radii;
+
+  let bestIdx = -1;
+  let bestT = Infinity;
+
+  for (let i = 0; i < sceneAtoms.count; i++) {
+    const i3 = i * 3;
+    const ocX = pos[i3] - ox;
+    const ocY = pos[i3 + 1] - oy;
+    const ocZ = pos[i3 + 2] - oz;
+
+    // Ignore atoms behind or clipped by nearClip along the camera view direction.
+    const viewDepth = ocX * forward[0] + ocY * forward[1] + ocZ * forward[2];
+    if (viewDepth < near) continue;
+
+    const proj = ocX * dx + ocY * dy + ocZ * dz;
+    if (proj <= 0) continue;
+
+    const r = Math.max(radii[i] * 1.35, 0.25);
+    const distSq = ocX * ocX + ocY * ocY + ocZ * ocZ - proj * proj;
+    const rSq = r * r;
+    if (distSq > rSq) continue;
+
+    const t = proj - Math.sqrt(Math.max(0, rSq - distSq));
+    if (t > 0 && t < bestT) {
+      bestT = t;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
 }

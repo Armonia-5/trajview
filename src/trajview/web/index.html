@@ -18,6 +18,8 @@
       <div class="tb-right">
         <span id="statusBadge" class="meta-pill subtle mono hidden">Buffering</span>
         <span id="metaPerf" class="meta-pill mono">FPS: -- | Cache: 0 (0.0 MiB)</span>
+        <button id="btnLabels" class="tb-btn active" type="button" title="Toggle 2D ID/distance labels">Labels: On</button>
+        <button id="btnMeasureTop" class="tb-btn" type="button" title="Toggle bond measurement mode (M)">Measure (M)</button>
         <button id="btnDepthCue" class="tb-btn" type="button" title="Toggle depth cue fog">DepthCue: Off</button>
         <button id="btnTheme" class="tb-btn" type="button" title="Toggle dark/light background">Theme: Dark</button>
         <button id="btnResetCam" class="tb-btn" type="button" title="Reset camera (R)">Reset Cam</button>
@@ -29,6 +31,7 @@
     <div id="workspace">
       <main id="viewport">
         <canvas id="glCanvas"></canvas>
+        <div id="labelOverlay" aria-hidden="true"></div>
         <div id="axisLabels" aria-hidden="true">
           <span id="lblX" class="axis-lbl">X</span>
           <span id="lblY" class="axis-lbl">Y</span>
@@ -78,6 +81,17 @@
             </div>
           </label>
           <div id="bondStats" class="note">Bonds: 0</div>
+          <label class="field-row">
+            <span>Near Clip (&#197;)</span>
+            <div class="near-clip-row">
+              <input id="nearClipRange" type="range" min="0.05" max="30.00" step="0.05" value="0.10">
+              <input id="nearClipNum" type="number" min="0.05" max="30.00" step="0.05" value="0.10">
+              <button id="btnNearClipReset" class="chip" type="button" title="Reset near clip to 0.10">Reset</button>
+            </div>
+          </label>
+          <div class="btn-row">
+            <button id="btnResetStyle" class="sm-btn" type="button" title="Restore defaults and clear saved overrides for active preset">Reset style</button>
+          </div>
           <label class="check-row">
             <input id="chkBox" type="checkbox" checked>
             <span>Cell wireframe</span>
@@ -137,6 +151,24 @@
           </div>
         </section>
 
+        <section class="panel-section">
+          <div class="section-header-row">
+            <h2>Monitored Bonds</h2>
+            <div class="section-actions">
+              <button id="btnMeasure" class="chip" type="button" title="Toggle bond measurement mode (M)">Measure (M)</button>
+              <button id="btnClearBonds" class="chip" type="button" title="Clear all monitored bonds">Clear</button>
+            </div>
+          </div>
+          <div id="measureHint" class="note hidden"></div>
+          <div id="monitoredBondsEmpty" class="note">No monitored bonds yet.</div>
+          <table id="monitoredBondsTable" class="monitor-table hidden">
+            <thead>
+              <tr><th>Pair</th><th style="text-align:right">Dist</th><th></th></tr>
+            </thead>
+            <tbody id="monitoredBondsList"></tbody>
+          </table>
+        </section>
+
         <section class="panel-section species-section">
           <h2>Species</h2>
           <div id="speciesList" class="species-list"></div>
@@ -170,6 +202,7 @@
           <span class="mono" id="readoutAtoms">Atoms: --</span>
           <span class="mono selection-info" id="selectionReadout">Sel: none (click atom)</span>
           <button id="btnFocusAtom" class="chip" type="button" title="Center camera on selected atom (F)" disabled>Focus (F)</button>
+          <button id="btnAddBondFromSel" class="chip" type="button" title="Start monitoring a bond from the selected atom" disabled>+ Bond</button>
         </div>
 
         <div class="pb-group">

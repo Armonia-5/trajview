@@ -83,6 +83,7 @@ def test_viewer_diagnostics_static_mime_and_traversal(tmp_path: Path) -> None:
         for rel, expected_mime in (
             ("app.js", "text/javascript; charset=utf-8"),
             ("protocol.js", "text/javascript; charset=utf-8"),
+            ("measurements.js", "text/javascript; charset=utf-8"),
             ("styles.css", "text/css; charset=utf-8"),
             ("index.html", "text/html; charset=utf-8"),
         ):
@@ -147,14 +148,177 @@ def test_web_ui_fixes_markers() -> None:
     app_js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
     renderer_js = (WEB_DIR / "renderer.js").read_text(encoding="utf-8")
 
-    for label in ("Shift a", "Shift b", "Shift c", "Focus (F)", "statusBadge"):
+    for label in (
+        "Shift a",
+        "Shift b",
+        "Shift c",
+        "Focus (F)",
+        "+ Bond",
+        "statusBadge",
+        "Near Clip",
+        "Reset style",
+        "Labels: On",
+        "Measure (M)",
+        "Monitored Bonds",
+        "labelOverlay",
+    ):
         assert label in index_html
     assert "contextmenu" in app_js
     assert "prefetchForStride" in app_js
+    assert "uploadMeasurementLines" in renderer_js
     assert "gl.disable(gl.BLEND)" in renderer_js
     assert "gl.depthMask(true)" in renderer_js
     assert "gl.frontFace(gl.CCW)" in renderer_js
     assert "cross(right, up)" in renderer_js
+
+
+def test_web_spec03b_measurements_camera_and_prefs() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not found in PATH")
+
+    meas_url = (WEB_DIR / "measurements.js").resolve().as_uri()
+    cam_url = (WEB_DIR / "camera.js").resolve().as_uri()
+    presets_url = (WEB_DIR / "presets.js").resolve().as_uri()
+
+    script = f"""
+import assert from "node:assert/strict";
+import {{ BondMonitor, evaluateMonitoredBonds }} from {meas_url!r};
+import {{ OrbitCamera, pickAtomFromScene }} from {cam_url!r};
+import {{
+  PREFS_STORAGE_KEY,
+  createDefaultPrefs,
+  createSpeciesConfigMap,
+  loadPrefs,
+  resetPresetStyleInPrefs,
+  savePrefs,
+}} from {presets_url!r};
+
+// 1. BondMonitor add / self-pair reject / A-B vs B-A dedup / single remove
+const mon = new BondMonitor();
+const ep1 = {{ atomId: 10, hasAtomIds: true, sourceIndex: 0, speciesLabel: "O", replicaShift: [0, 0, 0] }};
+const ep2 = {{ atomId: 20, hasAtomIds: true, sourceIndex: 1, speciesLabel: "H", replicaShift: [0, 0, 0] }};
+const ep2Rep = {{ atomId: 20, hasAtomIds: true, sourceIndex: 1, speciesLabel: "H", replicaShift: [1, 0, 0] }};
+
+assert.equal(mon.addBond(ep1, ep1).added, false);
+const r1 = mon.addBond(ep1, ep2);
+assert.equal(r1.added, true);
+assert.equal(mon.addBond(ep2, ep1).added, false); // duplicate reversed
+const r2 = mon.addBond(ep1, ep2Rep);
+assert.equal(r2.added, true); // different replica is distinct
+assert.equal(mon.list().length, 2);
+
+// 2. Exact triclinic distance with replica [1, 0, 0] and with Shift + Wrap
+const triFrame = {{
+  nAtoms: 2,
+  hasBox: true,
+  hasAtomIds: true,
+  atomIds: new Int32Array([10, 20]),
+  boxOrigin: new Float32Array([0, 0, 0]),
+  // a = (10, 0, 0), b = (2, 8, 0), c = (0, 0, 9)
+  boxMatrix: new Float32Array([10, 0, 0, 2, 8, 0, 0, 0, 9]),
+  speciesTable: ["O", "H"],
+  speciesIndices: new Uint16Array([0, 1]),
+  // atom 10 at (9.5, 0, 0), atom 20 at (0.5, 0, 0) -> replica [1,0,0] puts atom 20 at (10.5, 0, 0) => dist 1.0
+  positions: new Float32Array([9.5, 0.0, 0.0, 0.5, 0.0, 0.0]),
+}};
+const ev1 = evaluateMonitoredBonds(mon.list(), triFrame, {{ wrap: false, shift: [0, 0, 0] }});
+assert.ok(Math.abs(ev1.entries[0].distance - 9.0) < 1e-4, `expected 9.0, got ${{ev1.entries[0].distance}}`);
+assert.ok(Math.abs(ev1.entries[1].distance - 1.0) < 1e-4, `expected 1.0, got ${{ev1.entries[1].distance}}`);
+assert.equal(ev1.lineSegments.length, 12);
+
+// With Shift a = 0.25 + Wrap, primary distance stays 9.0 (atoms move to 2.0 and 3.0? Wait: frac 0.95+0.25=1.2->0.2 => 2.0, frac 0.05+0.25=0.3 => 3.0 -> dist 1.0!)
+const evShift = evaluateMonitoredBonds([r1.bond], triFrame, {{ wrap: true, shift: [0.25, 0, 0] }});
+assert.ok(Math.abs(evShift.entries[0].distance - 1.0) < 1e-4, `expected 1.0 after wrap+shift, got ${{evShift.entries[0].distance}}`);
+
+// Remove single bond by id
+assert.equal(mon.removeBond(r1.bond.id), true);
+assert.equal(mon.removeBond(r1.bond.id), false);
+assert.equal(mon.list().length, 1);
+
+// Variable-N frame missing atom 20 -> valid: false, no segment, no crash
+const shrunkFrame = {{
+  ...triFrame,
+  nAtoms: 1,
+  atomIds: new Int32Array([10]),
+  positions: new Float32Array([9.5, 0.0, 0.0]),
+  speciesIndices: new Uint16Array([0]),
+}};
+const evMissing = evaluateMonitoredBonds(mon.list(), shrunkFrame, {{ wrap: false, shift: [0, 0, 0] }});
+assert.equal(evMissing.entries[0].valid, false);
+assert.equal(evMissing.entries[0].distance, null);
+assert.equal(evMissing.lineSegments.length, 0);
+
+// 3. OrbitCamera nearClip projection, pickAtomFromScene clipping, and projectWorldPoint
+const cam = new OrbitCamera();
+cam.target = [0, 0, 0];
+cam.yaw = 0;
+cam.pitch = 0;
+cam.distance = 20;
+cam.sceneRadius = 10;
+cam.setNearClip(0.1);
+const pNear01 = cam.getProjectionMatrix(1.0);
+cam.setNearClip(12.0);
+assert.equal(cam.getNearFar().near, 12.0);
+const pNear12 = cam.getProjectionMatrix(1.0);
+assert.notEqual(pNear01[10], pNear12[10]);
+
+// Eye is at (0, 0, 20), looking toward (0, 0, 0):
+// Atom 0 at (0, 0, 15) has viewDepth = 5 (< 12 -> clipped!)
+// Atom 1 at (0, 0, 0) has viewDepth = 20 (>= 12 -> visible!)
+const pickScene = {{
+  count: 2,
+  positions: new Float32Array([0, 0, 15, 0, 0, 0]),
+  radii: new Float32Array([0.5, 0.5]),
+}};
+assert.equal(pickAtomFromScene(cam, pickScene, 0, 0, 1.0), 1);
+assert.equal(cam.projectWorldPoint([0, 0, 15], 1.0, 800, 600).visible, false);
+assert.equal(cam.projectWorldPoint([0, 0, 0], 1.0, 800, 600).visible, true);
+
+// 4. Preferences persistence with mock storage & per-preset override isolation
+const store = new Map();
+const mockStorage = {{
+  getItem: (k) => (store.has(k) ? store.get(k) : null),
+  setItem: (k, v) => store.set(k, String(v)),
+}};
+const prefs = createDefaultPrefs("vmdrc");
+prefs.nearClip = 4.5;
+prefs.theme = "light";
+prefs.speciesOverrides.vmdrc["6"] = {{ color: "#abcdef", radiusScale: 1.5, visible: true }};
+assert.equal(savePrefs(prefs, mockStorage), true);
+assert.ok(store.has(PREFS_STORAGE_KEY));
+
+const reloaded = loadPrefs(mockStorage);
+assert.equal(reloaded.nearClip, 4.5);
+assert.equal(reloaded.theme, "light");
+assert.equal(reloaded.speciesOverrides.vmdrc["6"].color, "#abcdef");
+assert.equal(reloaded.speciesOverrides.cpk["6"], undefined);
+
+const cfgVmd = createSpeciesConfigMap(["6"], "vmdrc", reloaded.speciesOverrides.vmdrc);
+assert.equal(cfgVmd.get("6").color, "#abcdef");
+const cfgCpk = createSpeciesConfigMap(["6"], "cpk", reloaded.speciesOverrides.cpk);
+assert.notEqual(cfgCpk.get("6").color, "#abcdef");
+
+resetPresetStyleInPrefs(reloaded, "vmdrc", mockStorage);
+assert.equal(reloaded.nearClip, 0.1);
+assert.deepEqual(reloaded.speciesOverrides.vmdrc, {{}});
+
+// Broken storage must never throw
+const brokenStorage = {{
+  getItem: () => {{ throw new Error("blocked"); }},
+  setItem: () => {{ throw new Error("blocked"); }},
+}};
+assert.equal(loadPrefs(brokenStorage).presetId, "vmdrc");
+assert.equal(savePrefs(reloaded, brokenStorage), false);
+"""
+    proc = subprocess.run(
+        [node, "--input-type=module"],
+        input=script,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"SPEC 03B JS test failed:\n{proc.stdout}\n{proc.stderr}"
 
 
 def test_web_geometry_pbc_shift_and_bonds_logic() -> None:
