@@ -4,6 +4,15 @@ import { buildDynamicBonds } from "./bonds.js";
 import { FrameCache } from "./cache.js";
 import { OrbitCamera, pickAtomFromScene } from "./camera.js";
 import {
+  buildExportFilename,
+  buildExportFrameList,
+  composeExportCanvas,
+  computeVideoBitrate,
+  pickVideoMimeType,
+  resolveExportDimensions,
+  triggerBlobDownload,
+} from "./export.js";
+import {
   BondMonitor,
   evaluateMonitoredBonds,
   formatAtomIdLabel,
@@ -40,6 +49,8 @@ const ui = {
   metaPerf: el("metaPerf"),
   btnLabels: el("btnLabels"),
   btnMeasureTop: el("btnMeasureTop"),
+  btnQuickPng: el("btnQuickPng"),
+  btnOpenExport: el("btnOpenExport"),
   btnDepthCue: el("btnDepthCue"),
   btnTheme: el("btnTheme"),
   btnResetCam: el("btnResetCam"),
@@ -119,6 +130,37 @@ const ui = {
   fpsInput: el("fpsInput"),
   loopMode: el("loopMode"),
   bufferReadout: el("bufferReadout"),
+
+  exportModal: el("exportModal"),
+  btnCloseExport: el("btnCloseExport"),
+  tabExportPng: el("tabExportPng"),
+  tabExportVideo: el("tabExportVideo"),
+  exportPanePng: el("exportPanePng"),
+  exportPaneVideo: el("exportPaneVideo"),
+  pngResolution: el("pngResolution"),
+  pngIncludeLabels: el("pngIncludeLabels"),
+  pngIncludeTimestamp: el("pngIncludeTimestamp"),
+  pngTransparent: el("pngTransparent"),
+  pngStatus: el("pngStatus"),
+  btnSavePng: el("btnSavePng"),
+
+  videoFormatInfo: el("videoFormatInfo"),
+  vidStart: el("vidStart"),
+  btnVidUseCurrent: el("btnVidUseCurrent"),
+  btnVidFull: el("btnVidFull"),
+  vidEnd: el("vidEnd"),
+  vidStride: el("vidStride"),
+  vidFps: el("vidFps"),
+  vidResolution: el("vidResolution"),
+  vidBitrate: el("vidBitrate"),
+  vidIncludeLabels: el("vidIncludeLabels"),
+  vidIncludeTimestamp: el("vidIncludeTimestamp"),
+  vidEstimate: el("vidEstimate"),
+  vidProgressWrap: el("vidProgressWrap"),
+  vidProgressBar: el("vidProgressBar"),
+  vidProgressText: el("vidProgressText"),
+  btnCancelVideo: el("btnCancelVideo"),
+  btnExportVideo: el("btnExportVideo"),
 };
 
 const state = {
@@ -175,6 +217,9 @@ const state = {
   fpsAccumTime: 0,
   effectiveFps: 0,
   bannerTimer: null,
+  exporting: false,
+  exportCancelRequested: false,
+  videoMime: null,
 };
 
 function showBanner(message, durationMs = 4000) {
@@ -1245,6 +1290,10 @@ function bindUiControls() {
   });
 
   window.addEventListener("keydown", (e) => {
+    if (state.exporting) {
+      if (e.key === "Escape") state.exportCancelRequested = true;
+      return;
+    }
     const tag = e.target && e.target.tagName ? e.target.tagName.toUpperCase() : "";
     if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") {
       return;
@@ -1279,8 +1328,12 @@ function bindUiControls() {
       focusSelectedAtom();
     } else if (e.key === "m" || e.key === "M") {
       setMeasureMode(!state.measureMode);
-    } else if (e.key === "Escape" && state.measureMode) {
-      setMeasureMode(false);
+    } else if (e.key === "Escape") {
+      if (!ui.exportModal.classList.contains("hidden") && !state.exporting) {
+        closeExportModal();
+      } else if (state.measureMode) {
+        setMeasureMode(false);
+      }
     }
   });
 
@@ -1289,6 +1342,444 @@ function bindUiControls() {
   syncSupercellInputs();
   syncShiftInputs();
   updateSelectionReadout();
+  bindExportControls();
+}
+
+function collectProjectedLabels(width, height) {
+  const aspect = width / Math.max(1, height);
+  const items = [];
+  if (state.selectedAtom) {
+    const sel = state.selectedAtom;
+    const p = state.camera.projectWorldPoint(sel.position, aspect, width, height);
+    if (p.visible && p.inFrame) {
+      const rep = formatReplicaTag(sel.replica);
+      items.push({
+        x: p.x,
+        y: p.y,
+        kind: "atom",
+        text: `${formatAtomIdLabel(sel)} (${sel.species})${rep ? ` ${rep}` : ""}`,
+      });
+    }
+  }
+  if (state.measureMode && state.pendingEndpointA) {
+    const pa = state.pendingEndpointA;
+    const p = state.camera.projectWorldPoint(pa.position, aspect, width, height);
+    if (p.visible && p.inFrame) {
+      items.push({ x: p.x, y: p.y, kind: "pending", text: `A: ${formatAtomIdLabel(pa)}` });
+    }
+  }
+  for (const entry of state.lastEvalBonds.entries) {
+    if (!entry.valid || !entry.midpoint) continue;
+    const p = state.camera.projectWorldPoint(entry.midpoint, aspect, width, height);
+    if (p.visible && p.inFrame) {
+      items.push({ x: p.x, y: p.y, kind: "bond", text: `${entry.distance.toFixed(2)} \u00c5` });
+    }
+  }
+  return items;
+}
+
+function setExportTab(tab) {
+  const isPng = tab === "png";
+  ui.tabExportPng.classList.toggle("active", isPng);
+  ui.tabExportVideo.classList.toggle("active", !isPng);
+  ui.exportPanePng.classList.toggle("hidden", !isPng);
+  ui.exportPaneVideo.classList.toggle("hidden", isPng);
+}
+
+function updateVideoEstimate() {
+  const plan = buildExportFrameList(
+    ui.vidStart.value,
+    ui.vidEnd.value,
+    ui.vidStride.value,
+    state.nFrames,
+    ui.vidFps.value,
+  );
+  const count = plan.frames.length;
+  const dur = plan.estimatedDurationSec.toFixed(1);
+  if (count > 1500) {
+    ui.vidEstimate.textContent = `${count} frames (~${dur} s) — large export (> 1500 frames), may take a while`;
+    ui.vidEstimate.classList.add("warn");
+  } else {
+    ui.vidEstimate.textContent = `${count} frames (~${dur} s)`;
+    ui.vidEstimate.classList.remove("warn");
+  }
+}
+
+function setExportUiLocked(locked) {
+  const toggleIds = [
+    ui.btnFirst,
+    ui.btnStepBack,
+    ui.btnPlayRev,
+    ui.btnPause,
+    ui.btnPlayFwd,
+    ui.btnStepFwd,
+    ui.btnLast,
+    ui.frameSlider,
+    ui.frameInput,
+    ui.strideInput,
+    ui.btnQuickPng,
+    ui.btnOpenExport,
+    ui.btnSavePng,
+    ui.btnExportVideo,
+    ui.btnCloseExport,
+    ui.tabExportPng,
+    ui.tabExportVideo,
+    ui.vidStart,
+    ui.vidEnd,
+    ui.vidStride,
+    ui.vidFps,
+    ui.vidResolution,
+    ui.vidBitrate,
+    ui.btnVidUseCurrent,
+    ui.btnVidFull,
+  ];
+  for (const node of toggleIds) {
+    if (node) node.disabled = locked;
+  }
+  ui.btnCancelVideo.classList.toggle("hidden", !locked);
+  ui.btnCancelVideo.disabled = false;
+}
+
+function openExportModal() {
+  ui.pngIncludeLabels.checked = state.showLabels;
+  ui.vidIncludeLabels.checked = state.showLabels;
+  const maxIdx = Math.max(0, state.nFrames - 1);
+  ui.vidStart.max = String(maxIdx);
+  ui.vidEnd.max = String(maxIdx);
+  if (parseInt(ui.vidEnd.value || "0", 10) === 0 && maxIdx > 0) {
+    ui.vidStart.value = String(state.currentIdx);
+    ui.vidEnd.value = String(Math.min(maxIdx, state.currentIdx + 300 * state.stride));
+  }
+  ui.vidStride.value = String(state.stride);
+  ui.vidFps.value = String(state.targetFps);
+  updateVideoEstimate();
+
+  state.videoMime = pickVideoMimeType();
+  if (state.videoMime) {
+    ui.videoFormatInfo.textContent = `Format: ${state.videoMime.label}`;
+    ui.videoFormatInfo.classList.remove("warn");
+    ui.btnExportVideo.disabled = state.nFrames === 0;
+  } else {
+    ui.videoFormatInfo.textContent = "Video export unavailable: MediaRecorder does not support MP4/WebM in this browser.";
+    ui.videoFormatInfo.classList.add("warn");
+    ui.btnExportVideo.disabled = true;
+  }
+
+  ui.exportModal.classList.remove("hidden");
+}
+
+function closeExportModal() {
+  if (state.exporting) return;
+  ui.exportModal.classList.add("hidden");
+}
+
+function exportPngSnapshot() {
+  if (!state.renderer || !state.currentFrame || state.exporting) return;
+  const presetId = ui.pngResolution.value || "viewport";
+  const includeLabels = Boolean(ui.pngIncludeLabels.checked);
+  const includeTimestamp = Boolean(ui.pngIncludeTimestamp.checked);
+  const transparentBackground = Boolean(ui.pngTransparent.checked);
+
+  const dims = resolveExportDimensions(
+    presetId,
+    "png",
+    ui.canvas.width,
+    ui.canvas.height,
+    state.renderer.getMaxExportDims(),
+  );
+  const exportCanvas = document.createElement("canvas");
+  exportCanvas.width = dims.width;
+  exportCanvas.height = dims.height;
+  const ctx = exportCanvas.getContext("2d");
+  if (!ctx) {
+    showBanner("Could not create 2D canvas for PNG export.", 4000);
+    return;
+  }
+
+  const labels = includeLabels ? collectProjectedLabels(dims.width, dims.height) : [];
+  const frameInfo = {
+    index: state.currentFrame.index,
+    timestep: state.currentFrame.timestep,
+  };
+
+  let actualW = dims.width;
+  let actualH = dims.height;
+  let wasClamped = dims.clamped;
+
+  // Render synchronously and copy inside the same tick to prevent blank buffers.
+  state.renderer.renderForExport(
+    state.camera,
+    dims.width,
+    dims.height,
+    { transparentBackground },
+    (glCanvas, meta) => {
+      actualW = meta.width;
+      actualH = meta.height;
+      wasClamped = wasClamped || meta.clamped;
+      composeExportCanvas(ctx, glCanvas, actualW, actualH, {
+        axisLabels: meta.axisLabels,
+        includeLabels,
+        labels,
+        includeTimestamp,
+        frameInfo,
+        isLightTheme: state.theme === "light",
+        transparentBackground,
+      });
+    },
+  );
+  state.needsRender = true;
+
+  const filename = buildExportFilename(state.info?.filename || "trajectory", "png", {
+    frame: frameInfo.index,
+    width: actualW,
+    height: actualH,
+  });
+
+  exportCanvas.toBlob((blob) => {
+    if (!blob) {
+      showBanner("Failed to encode PNG image.", 4000);
+      return;
+    }
+    triggerBlobDownload(blob, filename);
+    ui.pngStatus.textContent = wasClamped
+      ? `Saved ${filename} (clamped to GPU max ${actualW}\u00d7${actualH})`
+      : `Saved ${filename}`;
+    ui.pngStatus.classList.remove("hidden");
+  }, "image/png");
+}
+
+function sleepMs(ms) {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function runVideoExport() {
+  if (!state.renderer || !state.cache || state.nFrames === 0 || state.exporting) return;
+  const mime = state.videoMime || pickVideoMimeType();
+  if (!mime || typeof MediaRecorder === "undefined") {
+    showBanner("Video export is not supported in this browser (no MediaRecorder MIME).", 5000);
+    return;
+  }
+
+  const fps = Math.max(1, Math.min(60, parseInt(ui.vidFps.value || "30", 10) || 30));
+  const plan = buildExportFrameList(
+    ui.vidStart.value,
+    ui.vidEnd.value,
+    ui.vidStride.value,
+    state.nFrames,
+    fps,
+  );
+  if (plan.frames.length === 0) {
+    showBanner("No frames selected for video export.", 3000);
+    return;
+  }
+
+  const includeLabels = Boolean(ui.vidIncludeLabels.checked);
+  const includeTimestamp = Boolean(ui.vidIncludeTimestamp.checked);
+  const bitrate = ui.vidBitrate.value || "auto";
+  const dims = resolveExportDimensions(
+    ui.vidResolution.value || "1080p",
+    "video",
+    ui.canvas.width,
+    ui.canvas.height,
+    state.renderer.getMaxExportDims(),
+  );
+
+  const exportCanvas = document.createElement("canvas");
+  exportCanvas.width = dims.width;
+  exportCanvas.height = dims.height;
+  const ctx = exportCanvas.getContext("2d");
+  if (!ctx || typeof exportCanvas.captureStream !== "function") {
+    showBanner("Browser does not support canvas.captureStream() for video export.", 5000);
+    return;
+  }
+
+  setPlayDirection(0);
+  state.exporting = true;
+  state.exportCancelRequested = false;
+  const originalIdx = state.currentIdx;
+  setExportUiLocked(true);
+  ui.vidProgressWrap.classList.remove("hidden");
+  ui.vidProgressBar.style.width = "0%";
+  ui.vidProgressText.textContent = "Initializing encoder...";
+
+  let stream = null;
+  let recorder = null;
+  const chunks = [];
+  let stopPromise = null;
+
+  try {
+    stream = exportCanvas.captureStream(0);
+    const videoTrack = stream.getVideoTracks()[0];
+    const manualRequest = Boolean(videoTrack && typeof videoTrack.requestFrame === "function");
+    if (!manualRequest) {
+      stream.getTracks().forEach((t) => t.stop());
+      stream = exportCanvas.captureStream(fps);
+    }
+
+    const bps = computeVideoBitrate(dims.width, dims.height, bitrate);
+    recorder = new MediaRecorder(stream, {
+      mimeType: mime.mimeType,
+      videoBitsPerSecond: bps,
+    });
+    recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+    };
+    stopPromise = new Promise((resolve) => {
+      recorder.onstop = () => resolve();
+    });
+    recorder.start(250);
+
+    const track = stream.getVideoTracks()[0];
+    const frameIntervalMs = 1000 / fps;
+    let nextDeadline = performance.now();
+    const total = plan.frames.length;
+
+    for (let i = 0; i < total; i++) {
+      if (state.exportCancelRequested) {
+        break;
+      }
+      const idx = plan.frames[i];
+      let frame = state.cache.getCached(idx);
+      if (!frame) {
+        // Pause MediaRecorder during SSH batch fetch so latency causes zero video freezes.
+        if (recorder.state === "recording") {
+          recorder.pause();
+        }
+        ui.vidProgressText.textContent = `Fetching batch for frame ${idx} (${i + 1}/${total})...`;
+        const batchSize = state.cache.computeBatchSize();
+        if (plan.direction > 0) {
+          await state.cache.fetchBatch(idx, batchSize, plan.stride);
+        } else {
+          const stepsBack = Math.min(batchSize - 1, Math.floor(idx / plan.stride));
+          const bStart = idx - stepsBack * plan.stride;
+          await state.cache.fetchBatch(bStart, stepsBack + 1, plan.stride);
+        }
+        frame = state.cache.getCached(idx);
+        if (!frame) {
+          frame = await state.cache.fetchSingle(idx);
+        }
+        if (state.exportCancelRequested) break;
+        if (recorder.state === "paused") {
+          recorder.resume();
+        }
+        nextDeadline = performance.now();
+      }
+
+      displayFrame(frame);
+      const labels = includeLabels ? collectProjectedLabels(dims.width, dims.height) : [];
+      const frameInfo = { index: frame.index, timestep: frame.timestep };
+      state.renderer.renderForExport(
+        state.camera,
+        dims.width,
+        dims.height,
+        { transparentBackground: false },
+        (glCanvas, meta) => {
+          composeExportCanvas(ctx, glCanvas, meta.width, meta.height, {
+            axisLabels: meta.axisLabels,
+            includeLabels,
+            labels,
+            includeTimestamp,
+            frameInfo,
+            isLightTheme: state.theme === "light",
+            transparentBackground: false,
+          });
+        },
+      );
+
+      if (track && typeof track.requestFrame === "function") {
+        track.requestFrame();
+      }
+
+      const pct = ((i + 1) / total) * 100;
+      ui.vidProgressBar.style.width = `${pct.toFixed(1)}%`;
+      ui.vidProgressText.textContent = `Encoding frame ${i + 1} / ${total} (#${idx})`;
+
+      nextDeadline += frameIntervalMs;
+      const waitMs = Math.max(0, nextDeadline - performance.now());
+      await sleepMs(waitMs);
+    }
+
+    if (recorder && recorder.state !== "inactive") {
+      recorder.stop();
+      await stopPromise;
+    }
+
+    if (!state.exportCancelRequested && chunks.length > 0) {
+      const blob = new Blob(chunks, { type: mime.mimeType });
+      const filename = buildExportFilename(state.info?.filename || "trajectory", "video", {
+        start: plan.start,
+        end: plan.end,
+        stride: plan.stride,
+        fps,
+        extension: mime.extension,
+      });
+      triggerBlobDownload(blob, filename);
+      ui.vidProgressText.textContent = `Done: ${filename} (${(blob.size / (1024 * 1024)).toFixed(2)} MiB)`;
+    } else if (state.exportCancelRequested) {
+      ui.vidProgressText.textContent = "Export cancelled.";
+    }
+  } catch (err) {
+    showBanner(`Video export error: ${err.message || err}`, 5000);
+    ui.vidProgressText.textContent = `Error: ${err.message || err}`;
+  } finally {
+    if (recorder && recorder.state !== "inactive") {
+      try {
+        recorder.stop();
+        if (stopPromise) await stopPromise;
+      } catch {
+        // Ignore teardown errors
+      }
+    }
+    if (stream) {
+      stream.getTracks().forEach((t) => t.stop());
+    }
+    state.exporting = false;
+    state.exportCancelRequested = false;
+    setExportUiLocked(false);
+    if (state.nFrames > 0) {
+      await goToFrame(originalIdx);
+    }
+    state.needsRender = true;
+  }
+}
+
+function bindExportControls() {
+  ui.btnQuickPng.addEventListener("click", () => exportPngSnapshot());
+  ui.btnOpenExport.addEventListener("click", () => openExportModal());
+  ui.btnCloseExport.addEventListener("click", () => closeExportModal());
+  ui.exportModal.addEventListener("click", (e) => {
+    if (e.target === ui.exportModal && !state.exporting) {
+      closeExportModal();
+    }
+  });
+
+  ui.tabExportPng.addEventListener("click", () => setExportTab("png"));
+  ui.tabExportVideo.addEventListener("click", () => setExportTab("video"));
+  ui.btnSavePng.addEventListener("click", () => exportPngSnapshot());
+
+  ui.btnVidUseCurrent.addEventListener("click", () => {
+    ui.vidStart.value = String(state.currentIdx);
+    updateVideoEstimate();
+  });
+  ui.btnVidFull.addEventListener("click", () => {
+    ui.vidStart.value = "0";
+    ui.vidEnd.value = String(Math.max(0, state.nFrames - 1));
+    updateVideoEstimate();
+  });
+
+  for (const input of [ui.vidStart, ui.vidEnd, ui.vidStride, ui.vidFps]) {
+    input.addEventListener("input", () => updateVideoEstimate());
+    input.addEventListener("change", () => updateVideoEstimate());
+  }
+
+  ui.btnExportVideo.addEventListener("click", () => {
+    runVideoExport();
+  });
+  ui.btnCancelVideo.addEventListener("click", () => {
+    state.exportCancelRequested = true;
+    ui.vidProgressText.textContent = "Cancelling...";
+  });
 }
 
 function positionAxisLabels(labels) {

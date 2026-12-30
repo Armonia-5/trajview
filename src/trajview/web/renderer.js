@@ -329,7 +329,8 @@ export class MolecularRenderer {
     this.canvas = canvas;
     const gl = canvas.getContext("webgl2", {
       antialias: true,
-      alpha: false,
+      alpha: true,
+      premultipliedAlpha: false,
       depth: true,
       powerPreference: "high-performance",
     });
@@ -367,7 +368,7 @@ export class MolecularRenderer {
     gl.depthFunc(gl.LEQUAL);
     gl.depthMask(true);
     gl.disable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.enable(gl.CULL_FACE);
     gl.frontFace(gl.CCW);
     gl.cullFace(gl.BACK);
@@ -686,10 +687,93 @@ export class MolecularRenderer {
     gl.bufferData(gl.ARRAY_BUFFER, segments, gl.DYNAMIC_DRAW);
   }
 
-  render(camera) {
+  getMaxExportDims() {
     const gl = this.gl;
+    const vpDims = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
+    const rbSize = gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) || 4096;
+    const maxW = Math.min(vpDims ? vpDims[0] : 4096, rbSize);
+    const maxH = Math.min(vpDims ? vpDims[1] : 4096, rbSize);
+    return { maxWidth: Math.max(2, maxW), maxHeight: Math.max(2, maxH) };
+  }
+
+  render(camera) {
+    return this._renderScene(camera, {
+      transparentBackground: false,
+      triadSizePx: null,
+      triadPadPx: null,
+    });
+  }
+
+  /**
+   * Synchronously render at (targetWidth, targetHeight), invoke `onFrameReady` in the same tick
+   * (safe with preserveDrawingBuffer: false), then restore the original drawing buffer.
+   */
+  renderForExport(camera, targetWidth, targetHeight, options = {}, onFrameReady = null) {
+    const gl = this.gl;
+    const maxDims = this.getMaxExportDims();
+    let w = Math.max(2, Math.floor(targetWidth));
+    let h = Math.max(2, Math.floor(targetHeight));
+    let clamped = false;
+    if (w > maxDims.maxWidth || h > maxDims.maxHeight) {
+      const s = Math.min(maxDims.maxWidth / w, maxDims.maxHeight / h);
+      w = Math.max(2, Math.floor(w * s));
+      h = Math.max(2, Math.floor(h * s));
+      clamped = true;
+    }
+
+    const origW = this.canvas.width;
+    const origH = this.canvas.height;
+    const origStateW = this.width;
+    const origStateH = this.height;
+    const origDpr = this.dpr;
+    const transparent = Boolean(options.transparentBackground);
+    const exportScale = Math.max(1.0, Math.min(w, h) / 720);
+
+    try {
+      this.canvas.width = w;
+      this.canvas.height = h;
+      this.width = w;
+      this.height = h;
+      const triadSizePx = Math.min(w, h, Math.round(76 * exportScale));
+      const triadPadPx = Math.round(14 * exportScale);
+      const axisLabels = this._renderScene(camera, {
+        transparentBackground: transparent,
+        triadSizePx,
+        triadPadPx,
+      });
+      gl.flush();
+      if (typeof onFrameReady === "function") {
+        onFrameReady(this.canvas, {
+          width: w,
+          height: h,
+          axisLabels,
+          clamped,
+        });
+      }
+      return { width: w, height: h, clamped };
+    } finally {
+      this.canvas.width = origW;
+      this.canvas.height = origH;
+      this.width = origStateW;
+      this.height = origStateH;
+      this.dpr = origDpr;
+      this._renderScene(camera, {
+        transparentBackground: false,
+        triadSizePx: null,
+        triadPadPx: null,
+      });
+    }
+  }
+
+  _renderScene(camera, opts = {}) {
+    const gl = this.gl;
+    const transparent = Boolean(opts.transparentBackground);
     gl.viewport(0, 0, this.width, this.height);
-    gl.clearColor(this.bgColor[0], this.bgColor[1], this.bgColor[2], 1.0);
+    if (transparent) {
+      gl.clearColor(0.0, 0.0, 0.0, 0.0);
+    } else {
+      gl.clearColor(this.bgColor[0], this.bgColor[1], this.bgColor[2], 1.0);
+    }
     gl.depthMask(true);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
@@ -698,7 +782,7 @@ export class MolecularRenderer {
     const proj = camera.getProjectionMatrix(aspect);
     const fogNear = Math.max(0.1, camera.distance - camera.sceneRadius * 0.6);
     const fogFar = camera.distance + camera.sceneRadius * 1.9;
-    const cueFlag = this.depthCue ? 1 : 0;
+    const cueFlag = this.depthCue && !transparent ? 1 : 0;
 
     // Strictly opaque pass for spheres and bonds: depth write ON, blending OFF, CCW back-face culling
     gl.disable(gl.BLEND);
@@ -752,7 +836,8 @@ export class MolecularRenderer {
       this.measurementVerts > 0
     ) {
       gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      // Preserve destination alpha=1.0 on opaque viewport and accurate line alpha on transparent PNGs.
+      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       gl.useProgram(this.boxProg);
       gl.uniformMatrix4fv(this.boxLoc.uView, false, view);
       gl.uniformMatrix4fv(this.boxLoc.uProj, false, proj);
@@ -823,9 +908,16 @@ export class MolecularRenderer {
     }
 
     // Lower-left XYZ axes triad synced with camera rotation (vmd.rc: axes location lowerleft)
-    const triadSizeCss = 76;
-    const triadPx = Math.min(this.width, this.height, Math.floor(triadSizeCss * this.dpr));
-    const padPx = Math.floor(14 * this.dpr);
+    const triadSizeCss = opts.triadSizePx !== null && opts.triadSizePx !== undefined ? opts.triadSizePx : 76;
+    const padCss = opts.triadPadPx !== null && opts.triadPadPx !== undefined ? opts.triadPadPx : 14;
+    const triadPx =
+      opts.triadSizePx !== null && opts.triadSizePx !== undefined
+        ? Math.min(this.width, this.height, Math.floor(opts.triadSizePx))
+        : Math.min(this.width, this.height, Math.floor(triadSizeCss * this.dpr));
+    const padPx =
+      opts.triadPadPx !== null && opts.triadPadPx !== undefined
+        ? Math.floor(opts.triadPadPx)
+        : Math.floor(padCss * this.dpr);
     const rot = camera.getRotationMatrix();
     gl.viewport(padPx, padPx, triadPx, triadPx);
     gl.clear(gl.DEPTH_BUFFER_BIT);
@@ -839,7 +931,7 @@ export class MolecularRenderer {
     gl.bindVertexArray(null);
     gl.viewport(0, 0, this.width, this.height);
 
-    return this._computeAxisLabelPositions(rot, triadSizeCss, 14);
+    return this._computeAxisLabelPositions(rot, triadSizeCss, padCss);
   }
 
   _computeAxisLabelPositions(rot, triadSizeCss, padCss) {

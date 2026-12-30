@@ -84,6 +84,7 @@ def test_viewer_diagnostics_static_mime_and_traversal(tmp_path: Path) -> None:
             ("app.js", "text/javascript; charset=utf-8"),
             ("protocol.js", "text/javascript; charset=utf-8"),
             ("measurements.js", "text/javascript; charset=utf-8"),
+            ("export.js", "text/javascript; charset=utf-8"),
             ("styles.css", "text/css; charset=utf-8"),
             ("index.html", "text/html; charset=utf-8"),
         ):
@@ -161,15 +162,147 @@ def test_web_ui_fixes_markers() -> None:
         "Measure (M)",
         "Monitored Bonds",
         "labelOverlay",
+        "btnQuickPng",
+        "btnOpenExport",
+        "exportModal",
+        "Transparent background",
+        "Save PNG",
+        "Export Video",
     ):
         assert label in index_html
     assert "contextmenu" in app_js
     assert "prefetchForStride" in app_js
     assert "uploadMeasurementLines" in renderer_js
+    assert "renderForExport" in renderer_js
+    assert "blendFuncSeparate" in renderer_js
     assert "gl.disable(gl.BLEND)" in renderer_js
     assert "gl.depthMask(true)" in renderer_js
     assert "gl.frontFace(gl.CCW)" in renderer_js
     assert "cross(right, up)" in renderer_js
+
+
+def test_web_spec04_export_module() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not found in PATH")
+
+    export_url = (WEB_DIR / "export.js").resolve().as_uri()
+    script = f"""
+import assert from "node:assert/strict";
+import {{
+  buildExportFilename,
+  buildExportFrameList,
+  composeExportCanvas,
+  computeVideoBitrate,
+  pickVideoMimeType,
+  resolveExportDimensions,
+}} from {export_url!r};
+
+// 1. buildExportFrameList: forward, reverse, stride > 1, clamping, empty
+const fwd = buildExportFrameList(0, 10, 3, 20, 30);
+assert.deepEqual(fwd.frames, [0, 3, 6, 9]);
+assert.equal(fwd.direction, 1);
+assert.ok(Math.abs(fwd.estimatedDurationSec - 4 / 30) < 1e-6);
+
+const rev = buildExportFrameList(10, 2, 3, 20, 10);
+assert.deepEqual(rev.frames, [10, 7, 4]);
+assert.equal(rev.direction, -1);
+assert.ok(Math.abs(rev.estimatedDurationSec - 0.3) < 1e-6);
+
+const clamped = buildExportFrameList(-5, 999, 0, 5, 25);
+assert.deepEqual(clamped.frames, [0, 1, 2, 3, 4]);
+assert.equal(clamped.start, 0);
+assert.equal(clamped.end, 4);
+assert.equal(clamped.stride, 1);
+
+assert.deepEqual(buildExportFrameList(0, 10, 1, 0, 30).frames, []);
+
+// 2. pickVideoMimeType: MP4 preference, WebM fallback, null if unsupported
+const mp4Pick = pickVideoMimeType((m) => m.includes("avc1") || m.includes("vp9"));
+assert.equal(mp4Pick.extension, "mp4");
+assert.equal(mp4Pick.mimeType, "video/mp4;codecs=avc1.42E01E");
+
+const webmPick = pickVideoMimeType((m) => m.includes("vp9"));
+assert.equal(webmPick.extension, "webm");
+assert.equal(webmPick.mimeType, "video/webm;codecs=vp9");
+
+assert.equal(pickVideoMimeType(() => false), null);
+
+// 3. buildExportFilename: strip extension & sanitize unsafe chars
+assert.equal(
+  buildExportFilename("all_0.lammpstrj", "png", {{ frame: 42, width: 3840, height: 2160 }}),
+  "all_0_f42_3840x2160.png",
+);
+assert.equal(
+  buildExportFilename("dir/my traj:test!.dump", "video", {{ start: 10, end: 100, stride: 5, fps: 30, extension: "mp4" }}),
+  "my_traj_test_f10-100_s5_30fps.mp4",
+);
+
+// 4. resolveExportDimensions: even video dims, 4K PNG, GPU max clamping
+const oddVid = resolveExportDimensions("viewport", "video", 1281, 721, null);
+assert.equal(oddVid.width % 2, 0);
+assert.equal(oddVid.height % 2, 0);
+assert.equal(oddVid.width, 1280);
+assert.equal(oddVid.height, 720);
+
+const png4k = resolveExportDimensions("4k", "png", 800, 600, null);
+assert.equal(png4k.width, 3840);
+assert.equal(png4k.height, 2160);
+assert.equal(png4k.clamped, false);
+
+const gpuClamp = resolveExportDimensions("4k", "png", 800, 600, {{ maxWidth: 2048, maxHeight: 2048 }});
+assert.equal(gpuClamp.clamped, true);
+assert.ok(gpuClamp.width <= 2048 && gpuClamp.height <= 2048);
+
+assert.ok(computeVideoBitrate(1920, 1080, "high") > computeVideoBitrate(1920, 1080, "auto"));
+
+// 5. composeExportCanvas with mock 2D context
+const calls = [];
+const mockCtx = {{
+  font: "",
+  fillStyle: "",
+  strokeStyle: "",
+  lineWidth: 1,
+  textAlign: "",
+  textBaseline: "",
+  clearRect: (...a) => calls.push(["clearRect", ...a]),
+  drawImage: (...a) => calls.push(["drawImage", ...a]),
+  save: () => calls.push(["save"]),
+  restore: () => calls.push(["restore"]),
+  beginPath: () => calls.push(["beginPath"]),
+  moveTo: () => {{}},
+  lineTo: () => {{}},
+  quadraticCurveTo: () => {{}},
+  closePath: () => {{}},
+  fill: () => calls.push(["fill"]),
+  stroke: () => calls.push(["stroke"]),
+  measureText: (t) => ({{ width: t.length * 8 }}),
+  fillText: (t, ...a) => calls.push(["fillText", t, ...a]),
+}};
+composeExportCanvas(mockCtx, {{}}, 1920, 1080, {{
+  axisLabels: [{{ label: "X", x: 50, y: 50, color: "#f00" }}],
+  includeLabels: true,
+  labels: [{{ x: 400, y: 300, kind: "bond", text: "1.84 \\u00c5" }}],
+  includeTimestamp: true,
+  frameInfo: {{ index: 7, timestep: 700 }},
+  isLightTheme: false,
+  transparentBackground: false,
+}});
+assert.equal(calls[0][0], "clearRect");
+assert.equal(calls[1][0], "drawImage");
+const texts = calls.filter((c) => c[0] === "fillText").map((c) => c[1]);
+assert.ok(texts.includes("X"));
+assert.ok(texts.includes("1.84 \\u00c5"));
+assert.ok(texts.some((t) => t.includes("Frame 7 | t = 700")));
+"""
+    proc = subprocess.run(
+        [node, "--input-type=module"],
+        input=script,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"SPEC 04 export.js test failed:\n{proc.stdout}\n{proc.stderr}"
 
 
 def test_web_spec03b_measurements_camera_and_prefs() -> None:

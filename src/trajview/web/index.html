@@ -20,6 +20,8 @@
         <span id="metaPerf" class="meta-pill mono">FPS: -- | Cache: 0 (0.0 MiB)</span>
         <button id="btnLabels" class="tb-btn active" type="button" title="Toggle 2D ID/distance labels">Labels: On</button>
         <button id="btnMeasureTop" class="tb-btn" type="button" title="Toggle bond measurement mode (M)">Measure (M)</button>
+        <button id="btnQuickPng" class="tb-btn" type="button" title="Save instant PNG screenshot">PNG</button>
+        <button id="btnOpenExport" class="tb-btn" type="button" title="Open Screenshot / Video Export panel">Export</button>
         <button id="btnDepthCue" class="tb-btn" type="button" title="Toggle depth cue fog">DepthCue: Off</button>
         <button id="btnTheme" class="tb-btn" type="button" title="Toggle dark/light background">Theme: Dark</button>
         <button id="btnResetCam" class="tb-btn" type="button" title="Reset camera (R)">Reset Cam</button>
@@ -234,6 +236,103 @@
         </div>
       </div>
     </footer>
+  </div>
+
+  <div id="exportModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="exportModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="exportModalTitle">Export</h2>
+        <button id="btnCloseExport" class="rm-bond-btn" type="button" title="Close export dialog">&times;</button>
+      </div>
+      <div class="modal-tabs">
+        <button id="tabExportPng" class="tb-btn active" type="button">Screenshot (PNG)</button>
+        <button id="tabExportVideo" class="tb-btn" type="button">Video (MP4 / WebM)</button>
+      </div>
+
+      <div id="exportPanePng" class="modal-pane">
+        <label class="field-row">
+          <span>Resolution</span>
+          <select id="pngResolution">
+            <option value="viewport" selected>Viewport</option>
+            <option value="1080p">1920&times;1080</option>
+            <option value="1440p">2560&times;1440</option>
+            <option value="4k">3840&times;2160 (4K)</option>
+          </select>
+        </label>
+        <label class="check-row">
+          <input id="pngIncludeLabels" type="checkbox" checked>
+          <span>Include labels (IDs &amp; distances)</span>
+        </label>
+        <label class="check-row">
+          <input id="pngIncludeTimestamp" type="checkbox" checked>
+          <span>Include frame/timestep overlay</span>
+        </label>
+        <label class="check-row">
+          <input id="pngTransparent" type="checkbox">
+          <span>Transparent background</span>
+        </label>
+        <div id="pngStatus" class="note hidden"></div>
+        <div class="modal-actions">
+          <button id="btnSavePng" class="pb-btn active" type="button">Save PNG</button>
+        </div>
+      </div>
+
+      <div id="exportPaneVideo" class="modal-pane hidden">
+        <div id="videoFormatInfo" class="note">Format: detecting...</div>
+        <div class="field-row">
+          <span>Start frame</span>
+          <div class="inline-num">
+            <input id="vidStart" type="number" min="0" step="1" value="0">
+            <button id="btnVidUseCurrent" class="chip" type="button">Use current</button>
+            <button id="btnVidFull" class="chip" type="button">Full</button>
+          </div>
+        </div>
+        <label class="field-row">
+          <span>End frame</span>
+          <input id="vidEnd" type="number" min="0" step="1" value="0">
+        </label>
+        <label class="field-row">
+          <span>Stride</span>
+          <input id="vidStride" type="number" min="1" step="1" value="1">
+        </label>
+        <label class="field-row">
+          <span>FPS</span>
+          <input id="vidFps" type="number" min="1" max="60" step="1" value="30">
+        </label>
+        <label class="field-row">
+          <span>Resolution</span>
+          <select id="vidResolution">
+            <option value="viewport">Viewport (even)</option>
+            <option value="720p">1280&times;720</option>
+            <option value="1080p" selected>1920&times;1080</option>
+          </select>
+        </label>
+        <label class="field-row">
+          <span>Bitrate</span>
+          <select id="vidBitrate">
+            <option value="auto" selected>Auto (6&ndash;10 Mbps)</option>
+            <option value="high">High (10&ndash;16 Mbps)</option>
+          </select>
+        </label>
+        <label class="check-row">
+          <input id="vidIncludeLabels" type="checkbox" checked>
+          <span>Include labels (IDs &amp; distances)</span>
+        </label>
+        <label class="check-row">
+          <input id="vidIncludeTimestamp" type="checkbox" checked>
+          <span>Include frame/timestep overlay</span>
+        </label>
+        <div id="vidEstimate" class="note mono">0 frames (~0.0 s)</div>
+        <div id="vidProgressWrap" class="progress-wrap hidden">
+          <div class="progress-track"><div id="vidProgressBar" class="progress-bar"></div></div>
+          <div id="vidProgressText" class="note mono">Ready.</div>
+        </div>
+        <div class="modal-actions">
+          <button id="btnCancelVideo" class="pb-btn hidden" type="button">Cancel</button>
+          <button id="btnExportVideo" class="pb-btn active" type="button">Export Video</button>
+        </div>
+      </div>
+    </div>
   </div>
 
   <script type="module" src="/static/app.js"></script>
