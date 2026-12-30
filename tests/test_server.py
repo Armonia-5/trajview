@@ -246,8 +246,8 @@ def test_http_endpoints_and_errors(tmp_path: Path) -> None:
     before_files = set(tmp_path.iterdir())
 
     with _running_server(traj) as (base_url, _state):
-        # Diagnostic HTML page /
-        status, headers, body = _http_get(f"{base_url}/")
+        # Diagnostic HTML page /diagnostics
+        status, headers, body = _http_get(f"{base_url}/diagnostics")
         assert status == 200
         assert "text/html" in headers["content-type"]
         assert headers["cache-control"] == "no-store"

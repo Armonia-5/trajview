@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TrajView — WebGL2 Trajectory Viewer</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div id="app">
+    <header id="topbar">
+      <div class="tb-left">
+        <span class="brand">TrajView</span>
+        <span id="metaFile" class="meta-pill">Loading...</span>
+        <span id="metaFormat" class="meta-pill subtle">--</span>
+        <span id="metaAtoms" class="meta-pill subtle">0 atoms</span>
+      </div>
+      <div class="tb-right">
+        <span id="metaPerf" class="meta-pill mono">FPS: -- | Cache: 0 (0.0 MiB)</span>
+        <button id="btnDepthCue" class="tb-btn" type="button" title="Toggle depth cue fog">DepthCue: Off</button>
+        <button id="btnTheme" class="tb-btn" type="button" title="Toggle dark/light background">Theme: Dark</button>
+        <button id="btnResetCam" class="tb-btn" type="button" title="Reset camera (R)">Reset Cam</button>
+        <a class="tb-link" href="/diagnostics" title="Open TVF1/TVB1 diagnostics">Diagnostics</a>
+        <button id="btnToggleSidebar" class="tb-btn" type="button" title="Toggle inspector panel">Panel</button>
+      </div>
+    </header>
+
+    <div id="workspace">
+      <main id="viewport">
+        <canvas id="glCanvas"></canvas>
+        <div id="axisLabels" aria-hidden="true">
+          <span id="lblX" class="axis-lbl">X</span>
+          <span id="lblY" class="axis-lbl">Y</span>
+          <span id="lblZ" class="axis-lbl">Z</span>
+        </div>
+        <div id="banner" class="banner hidden" role="status"></div>
+        <div id="fatalError" class="fatal hidden" role="alert"></div>
+      </main>
+
+      <aside id="sidebar">
+        <section class="panel-section">
+          <h2>Representation</h2>
+          <label class="field-row">
+            <span>Preset</span>
+            <select id="presetSelect">
+              <option value="vmdrc" selected>vmd.rc</option>
+              <option value="cpk">CPK</option>
+            </select>
+          </label>
+          <label class="check-row">
+            <input id="chkVdw" type="checkbox" checked>
+            <span>VDW Spheres</span>
+          </label>
+          <label class="field-row">
+            <span>VDW radius (&#197;)</span>
+            <div class="inline-num">
+              <input id="vdwRadiusRange" type="range" min="0.08" max="1.2" step="0.02" value="0.30">
+              <input id="vdwRadiusNum" type="number" min="0.05" max="2.5" step="0.05" value="0.30">
+            </div>
+          </label>
+          <label class="check-row">
+            <input id="chkBonds" type="checkbox" checked>
+            <span>DynamicBonds</span>
+          </label>
+          <label class="field-row">
+            <span>Cutoff (&#197;)</span>
+            <div class="inline-num">
+              <input id="bondCutoffRange" type="range" min="0.5" max="3.5" step="0.05" value="1.80">
+              <input id="bondCutoffNum" type="number" min="0.2" max="5.0" step="0.05" value="1.80">
+            </div>
+          </label>
+          <label class="field-row">
+            <span>Bond radius (&#197;)</span>
+            <div class="inline-num">
+              <input id="bondRadiusRange" type="range" min="0.02" max="0.35" step="0.01" value="0.10">
+              <input id="bondRadiusNum" type="number" min="0.01" max="0.8" step="0.01" value="0.10">
+            </div>
+          </label>
+          <div id="bondStats" class="note">Bonds: 0</div>
+          <label class="check-row">
+            <input id="chkBox" type="checkbox" checked>
+            <span>Cell wireframe</span>
+          </label>
+        </section>
+
+        <section class="panel-section">
+          <h2>PBC / Supercell</h2>
+          <div id="pbcNote" class="note hidden"></div>
+          <div id="pbcControls">
+            <label class="check-row">
+              <input id="chkWrap" type="checkbox">
+              <span>Wrap into box</span>
+            </label>
+            <label class="check-row">
+              <input id="chkDimImages" type="checkbox" checked>
+              <span>Dim images</span>
+            </label>
+            <div class="sc-grid">
+              <span>Axis</span><span>Min</span><span>Max</span>
+              <span class="axis-tag ax-a">a</span>
+              <input id="scAMin" type="number" min="-2" max="2" step="1" value="0">
+              <input id="scAMax" type="number" min="-2" max="2" step="1" value="0">
+              <span class="axis-tag ax-b">b</span>
+              <input id="scBMin" type="number" min="-2" max="2" step="1" value="0">
+              <input id="scBMax" type="number" min="-2" max="2" step="1" value="0">
+              <span class="axis-tag ax-c">c</span>
+              <input id="scCMin" type="number" min="-2" max="2" step="1" value="0">
+              <input id="scCMax" type="number" min="-2" max="2" step="1" value="0">
+            </div>
+            <div class="btn-row">
+              <button id="btnScPlusMinus1" class="sm-btn" type="button">&plusmn;1</button>
+              <button id="btnScReset" class="sm-btn" type="button">Reset 1&times;1&times;1</button>
+            </div>
+            <div id="replicaStats" class="note">Replicas: 1 (1&times;1&times;1)</div>
+          </div>
+        </section>
+
+        <section class="panel-section species-section">
+          <h2>Species</h2>
+          <div id="speciesList" class="species-list"></div>
+        </section>
+      </aside>
+    </div>
+
+    <footer id="playback">
+      <div class="pb-row pb-main">
+        <div class="pb-buttons">
+          <button id="btnFirst" class="pb-btn" type="button" title="First frame (Home)">|&laquo;</button>
+          <button id="btnStepBack" class="pb-btn" type="button" title="Step back by stride (Left)">&laquo;</button>
+          <button id="btnPlayRev" class="pb-btn" type="button" title="Play reverse">Rev</button>
+          <button id="btnPause" class="pb-btn active" type="button" title="Pause (Space)">Pause</button>
+          <button id="btnPlayFwd" class="pb-btn" type="button" title="Play forward">Play</button>
+          <button id="btnStepFwd" class="pb-btn" type="button" title="Step forward by stride (Right)">&raquo;</button>
+          <button id="btnLast" class="pb-btn" type="button" title="Last frame (End)">&raquo;|</button>
+        </div>
+
+        <input id="frameSlider" type="range" min="0" max="0" value="0" step="1">
+
+        <div class="pb-jump">
+          <input id="frameInput" type="number" min="0" max="0" value="0" step="1" title="Jump to frame index">
+          <span id="frameReadout" class="mono">0 / 0</span>
+        </div>
+      </div>
+
+      <div class="pb-row pb-meta">
+        <div class="pb-group">
+          <span class="mono" id="readoutTimestep">Timestep: --</span>
+          <span class="mono" id="readoutAtoms">Atoms: --</span>
+        </div>
+
+        <div class="pb-group">
+          <label class="pb-label">Stride
+            <input id="strideInput" type="number" min="1" step="1" value="1">
+          </label>
+          <div class="stride-chips">
+            <button type="button" class="chip" data-stride="1">1</button>
+            <button type="button" class="chip" data-stride="5">5</button>
+            <button type="button" class="chip" data-stride="10">10</button>
+            <button type="button" class="chip" data-stride="50">50</button>
+            <button type="button" class="chip" data-stride="100">100</button>
+            <button type="button" class="chip" data-stride="1000">1000</button>
+          </div>
+        </div>
+
+        <div class="pb-group">
+          <label class="pb-label">FPS
+            <input id="fpsInput" type="number" min="1" max="60" step="1" value="30">
+          </label>
+          <label class="pb-label">Mode
+            <select id="loopMode">
+              <option value="loop" selected>Loop</option>
+              <option value="once">Once</option>
+              <option value="rock">Rock</option>
+            </select>
+          </label>
+          <span id="bufferReadout" class="mono">Buf: 0</span>
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

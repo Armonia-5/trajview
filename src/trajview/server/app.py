@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 from trajview import __version__
@@ -14,6 +15,14 @@ from .state import (
     DEFAULT_MAX_BATCH_FRAMES,
     TrajectoryState,
 )
+
+_WEB_DIR = (Path(__file__).resolve().parent.parent / "web").resolve()
+_STATIC_MIME_TYPES: dict[str, str] = {
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".svg": "image/svg+xml",
+}
 
 DIAGNOSTIC_HTML = """<!doctype html>
 <html lang="en">
@@ -298,13 +307,55 @@ class TrajViewRequestHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             raise ValueError(f"Query parameter {name!r} must be an integer, got {raw!r}") from exc
 
+    def _serve_static(self, raw_rel: str) -> None:
+        if not raw_rel or raw_rel.startswith("/") or "\\" in raw_rel or "\x00" in raw_rel:
+            self._send_error_json(403, "Forbidden")
+            return
+        decoded = urllib.parse.unquote(raw_rel)
+        if not decoded or decoded.startswith("/") or "\\" in decoded or "\x00" in decoded:
+            self._send_error_json(403, "Forbidden")
+            return
+        parts = decoded.split("/")
+        if any(part in ("", ".", "..") or ":" in part for part in parts):
+            self._send_error_json(403, "Forbidden")
+            return
+
+        candidate = (_WEB_DIR / decoded).resolve(strict=False)
+        if candidate == _WEB_DIR or not candidate.is_relative_to(_WEB_DIR):
+            self._send_error_json(403, "Forbidden")
+            return
+
+        mime = _STATIC_MIME_TYPES.get(candidate.suffix.lower())
+        if mime is None or not candidate.is_file():
+            self._send_error_json(404, f"Static file not found: {decoded}")
+            return
+
+        try:
+            body = candidate.read_bytes()
+        except OSError as exc:
+            self._send_error_json(500, f"Failed to read static asset: {exc}")
+            return
+        self._send_bytes(200, mime, body)
+
     def do_GET(self) -> None:  # noqa: N802
         try:
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
 
             if path == "/":
+                index_file = _WEB_DIR / "index.html"
+                if not index_file.is_file():
+                    self._send_error_json(404, "Viewer frontend not found")
+                    return
+                self._send_bytes(200, "text/html; charset=utf-8", index_file.read_bytes())
+                return
+
+            if path == "/diagnostics":
                 self._send_bytes(200, "text/html; charset=utf-8", _DIAGNOSTIC_HTML_BYTES)
+                return
+
+            if path.startswith("/static/"):
+                self._serve_static(path[len("/static/") :])
                 return
 
             if path == "/api/health":

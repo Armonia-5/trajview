@@ -15,6 +15,9 @@ trajview = "trajview.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"trajview.web" = ["*.html", "*.css", "*.js", "*.svg"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
