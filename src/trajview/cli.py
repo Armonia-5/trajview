@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import getpass
+import signal
+import socket
 import sys
+import threading
 import time
 from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 
@@ -150,6 +155,87 @@ def _cmd_inspect(file_path: str, frame_index: int) -> int:
     return 0
 
 
+def _cmd_serve(file_path: str, host: str, port: int, cache_mb: float) -> int:
+    from .server import TrajectoryState, create_server
+
+    if port < 0 or port > 65535:
+        print(f"Error: --port must be between 0 and 65535, got {port}", file=sys.stderr)
+        return 1
+    if cache_mb < 0:
+        print(f"Error: --cache-mb must be >= 0, got {cache_mb}", file=sys.stderr)
+        return 1
+
+    max_cache_bytes = int(cache_mb * 1024 * 1024)
+    try:
+        reader = open_trajectory(file_path)
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        state = TrajectoryState(reader, max_cache_bytes=max_cache_bytes)
+    except Exception as exc:
+        reader.close()
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        server = create_server(state, host=host, port=port)
+    except OSError as exc:
+        state.close()
+        print(f"Error: could not bind server to {host}:{port}: {exc}", file=sys.stderr)
+        return 1
+
+    actual_host, actual_port = server.server_address[:2]
+    info = state.get_info_dict()
+    try:
+        user = getpass.getuser()
+    except Exception:
+        user = "<user>"
+    hostname = socket.gethostname() or "<hostname>"
+    tunnel_host = "127.0.0.1" if actual_host == "0.0.0.0" else actual_host
+
+    print("TrajView server ready", flush=True)
+    print(f"  File:       {info['filename']} ({info['format']})", flush=True)
+    print(
+        f"  Frames:     {info['n_frames']}  |  Atoms (f0): {info['n_atoms_first_frame']}",
+        flush=True,
+    )
+    print(
+        f"  Index time: {info['index_time_sec'] * 1000.0:.2f} ms  |  Cache cap: {cache_mb:g} MiB",
+        flush=True,
+    )
+    print(f"  Local URL:  http://{actual_host}:{actual_port}/", flush=True)
+    print(
+        f"  SSH tunnel: ssh -N -L {actual_port}:{tunnel_host}:{actual_port} {user}@{hostname}",
+        flush=True,
+    )
+    print("Press Ctrl+C to stop.", flush=True)
+
+    prev_sigterm: Any = None
+    has_sigterm = hasattr(signal, "SIGTERM")
+
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    try:
+        if has_sigterm and threading.current_thread() is threading.main_thread():
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down TrajView server...", flush=True)
+    finally:
+        if has_sigterm and prev_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except ValueError:
+                pass
+        server.server_close()
+        state.close()
+
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="trajview",
@@ -168,6 +254,29 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         help="Frame index to read (0-based, negative indices allowed; default: 0)",
     )
+
+    serve_parser = subparsers.add_parser(
+        "serve",
+        help="Start the local HTTP server exposing TVF1/TVB1 binary streams.",
+    )
+    serve_parser.add_argument("file", help="Path to trajectory file (.lammpstrj, .dump, .xyz, .pdb)")
+    serve_parser.add_argument(
+        "--port",
+        type=int,
+        default=8765,
+        help="TCP port to bind (default: 8765; use 0 for an ephemeral port)",
+    )
+    serve_parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Interface to bind (default: 127.0.0.1)",
+    )
+    serve_parser.add_argument(
+        "--cache-mb",
+        type=float,
+        default=32.0,
+        help="Maximum LRU frame cache size in MiB (default: 32)",
+    )
     return parser
 
 
@@ -176,6 +285,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "inspect":
         return _cmd_inspect(args.file, args.frame)
+    if args.command == "serve":
+        return _cmd_serve(args.file, args.host, args.port, args.cache_mb)
     parser.error(f"Unknown command: {args.command}")
     return 2
 
