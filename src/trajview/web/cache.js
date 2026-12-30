@@ -202,6 +202,35 @@ export class FrameCache {
   }
 
   /**
+   * Immediately trigger a TVB1 prefetch batch aligned to a newly selected stride.
+   */
+  prefetchForStride(currentIdx, stride, direction = 1) {
+    if (this.nFrames === 0) return;
+    const cleanStride = Math.max(1, stride | 0);
+    const dir = direction < 0 ? -1 : 1;
+    const batchSize = this.computeBatchSize();
+    if (dir > 0) {
+      let start = Math.max(0, Math.min(this.nFrames - 1, currentIdx | 0));
+      while (start < this.nFrames && this.lru.has(start)) {
+        start += cleanStride;
+      }
+      if (start < this.nFrames) {
+        this.fetchBatch(start, batchSize, cleanStride).catch(() => {});
+      }
+    } else {
+      let end = Math.max(0, Math.min(this.nFrames - 1, currentIdx | 0));
+      while (end >= 0 && this.lru.has(end)) {
+        end -= cleanStride;
+      }
+      if (end >= 0) {
+        const stepsBack = Math.min(batchSize - 1, Math.floor(end / cleanStride));
+        const start = end - stepsBack * cleanStride;
+        this.fetchBatch(start, stepsBack + 1, cleanStride).catch(() => {});
+      }
+    }
+  }
+
+  /**
    * Ensure lookahead frames are prefetched in either forward (+1) or reverse (-1) direction.
    */
   maybePrefetch(currentIdx, stride, direction) {

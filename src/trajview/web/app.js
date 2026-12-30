@@ -26,12 +26,14 @@ const ui = {
   metaFile: el("metaFile"),
   metaFormat: el("metaFormat"),
   metaAtoms: el("metaAtoms"),
+  statusBadge: el("statusBadge"),
   metaPerf: el("metaPerf"),
   btnDepthCue: el("btnDepthCue"),
   btnTheme: el("btnTheme"),
   btnResetCam: el("btnResetCam"),
   btnToggleSidebar: el("btnToggleSidebar"),
   sidebar: el("sidebar"),
+  viewport: el("viewport"),
   canvas: el("glCanvas"),
   banner: el("banner"),
   fatalError: el("fatalError"),
@@ -55,6 +57,13 @@ const ui = {
   pbcControls: el("pbcControls"),
   chkWrap: el("chkWrap"),
   chkDimImages: el("chkDimImages"),
+  shiftARange: el("shiftARange"),
+  shiftAVal: el("shiftAVal"),
+  shiftBRange: el("shiftBRange"),
+  shiftBVal: el("shiftBVal"),
+  shiftCRange: el("shiftCRange"),
+  shiftCVal: el("shiftCVal"),
+  btnShiftReset: el("btnShiftReset"),
   scAMin: el("scAMin"),
   scAMax: el("scAMax"),
   scBMin: el("scBMin"),
@@ -79,6 +88,8 @@ const ui = {
   frameReadout: el("frameReadout"),
   readoutTimestep: el("readoutTimestep"),
   readoutAtoms: el("readoutAtoms"),
+  selectionReadout: el("selectionReadout"),
+  btnFocusAtom: el("btnFocusAtom"),
   strideInput: el("strideInput"),
   fpsInput: el("fpsInput"),
   loopMode: el("loopMode"),
@@ -107,7 +118,10 @@ const state = {
 
   wrap: false,
   dimImages: true,
+  shift: [0, 0, 0],
   supercell: { aMin: 0, aMax: 0, bMin: 0, bMax: 0, cMin: 0, cMax: 0 },
+  lastSceneAtoms: null,
+  selectedAtom: null,
 
   // Playback
   playDir: 0, // -1 rev, 0 paused, +1 fwd
@@ -117,7 +131,7 @@ const state = {
   loopMode: "loop",
   lastPlayStepMs: 0,
   pendingFrame: false,
-  lastWaitNoticeMs: 0,
+  bufferingTarget: null,
 
   // Render tracking
   needsRender: true,
@@ -162,6 +176,151 @@ function updatePerfReadout() {
   const fetchTag = stats.inFlight > 0 ? " *" : "";
   ui.metaPerf.textContent = `FPS: ${fpsStr} | Cache: ${stats.frames} (${stats.mib.toFixed(1)} MiB)${fetchTag}`;
   ui.bufferReadout.textContent = `Buf: ${stats.frames}${fetchTag}`;
+
+  if (state.bufferingTarget !== null) {
+    ui.statusBadge.textContent = `Buffering #${state.bufferingTarget}...`;
+    ui.statusBadge.classList.remove("hidden");
+    ui.statusBadge.classList.add("active");
+  } else if (stats.inFlight > 0) {
+    ui.statusBadge.textContent = "Prefetching...";
+    ui.statusBadge.classList.remove("hidden");
+    ui.statusBadge.classList.remove("active");
+  } else {
+    ui.statusBadge.classList.add("hidden");
+    ui.statusBadge.classList.remove("active");
+  }
+}
+
+function updateSelectionReadout() {
+  const sel = state.selectedAtom;
+  if (!sel) {
+    ui.selectionReadout.textContent = "Sel: none (click atom)";
+    ui.btnFocusAtom.disabled = true;
+    if (state.renderer) state.renderer.uploadSelectionMarker(null, 0);
+    return;
+  }
+  const [x, y, z] = sel.position;
+  const [ia, ib, ic] = sel.replica;
+  const repTag = ia !== 0 || ib !== 0 || ic !== 0 ? ` [${ia},${ib},${ic}]` : "";
+  ui.selectionReadout.textContent = `Sel: id=${sel.atomId} ${sel.species}${repTag} (${x.toFixed(2)}, ${y.toFixed(2)}, ${z.toFixed(2)})`;
+  ui.btnFocusAtom.disabled = false;
+  if (state.renderer) {
+    state.renderer.uploadSelectionMarker(sel.position, sel.radius);
+  }
+}
+
+function syncSelectionFromScene(sceneAtoms, frame) {
+  const sel = state.selectedAtom;
+  if (!sel || !sceneAtoms || sceneAtoms.count === 0) {
+    updateSelectionReadout();
+    return;
+  }
+  const [ta, tb, tc] = sel.replica;
+  for (let i = 0; i < sceneAtoms.count; i++) {
+    if (sceneAtoms.sourceIndex[i] !== sel.sourceIndex) continue;
+    const i3 = i * 3;
+    if (
+      sceneAtoms.replicaShift[i3] === ta &&
+      sceneAtoms.replicaShift[i3 + 1] === tb &&
+      sceneAtoms.replicaShift[i3 + 2] === tc
+    ) {
+      sel.position = [
+        sceneAtoms.positions[i3],
+        sceneAtoms.positions[i3 + 1],
+        sceneAtoms.positions[i3 + 2],
+      ];
+      sel.radius = sceneAtoms.radii[i];
+      sel.atomId = sceneAtoms.atomId[i];
+      sel.species = frame.speciesTable[sceneAtoms.speciesIndex[i]] ?? sel.species;
+      updateSelectionReadout();
+      return;
+    }
+  }
+  // Atom hidden or replica removed from supercell
+  state.selectedAtom = null;
+  updateSelectionReadout();
+}
+
+function focusSelectedAtom() {
+  if (!state.selectedAtom) return;
+  state.camera.focusOn(state.selectedAtom.position);
+  state.needsRender = true;
+}
+
+function syncShiftInputs() {
+  ui.shiftARange.value = String(state.shift[0]);
+  ui.shiftAVal.textContent = state.shift[0].toFixed(2);
+  ui.shiftBRange.value = String(state.shift[1]);
+  ui.shiftBVal.textContent = state.shift[1].toFixed(2);
+  ui.shiftCRange.value = String(state.shift[2]);
+  ui.shiftCVal.textContent = state.shift[2].toFixed(2);
+}
+
+function pickAtomAtClientPoint(clientX, clientY) {
+  const sceneAtoms = state.lastSceneAtoms;
+  const frame = state.currentFrame;
+  if (!sceneAtoms || !frame || sceneAtoms.count === 0) {
+    state.selectedAtom = null;
+    updateSelectionReadout();
+    state.needsRender = true;
+    return;
+  }
+
+  const rect = ui.canvas.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+  const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
+  const ndcY = 1 - ((clientY - rect.top) / rect.height) * 2;
+  const aspect = rect.width / rect.height;
+  const { origin, dir } = state.camera.screenPointToRay(ndcX, ndcY, aspect);
+
+  const ox = origin[0], oy = origin[1], oz = origin[2];
+  const dx = dir[0], dy = dir[1], dz = dir[2];
+  const pos = sceneAtoms.positions;
+  const radii = sceneAtoms.radii;
+
+  let bestIdx = -1;
+  let bestT = Infinity;
+
+  for (let i = 0; i < sceneAtoms.count; i++) {
+    const i3 = i * 3;
+    const ocX = pos[i3] - ox;
+    const ocY = pos[i3 + 1] - oy;
+    const ocZ = pos[i3 + 2] - oz;
+    const proj = ocX * dx + ocY * dy + ocZ * dz;
+    if (proj <= 0) continue;
+
+    const r = Math.max(radii[i] * 1.35, 0.25);
+    const distSq = ocX * ocX + ocY * ocY + ocZ * ocZ - proj * proj;
+    const rSq = r * r;
+    if (distSq > rSq) continue;
+
+    const t = proj - Math.sqrt(Math.max(0, rSq - distSq));
+    if (t > 0 && t < bestT) {
+      bestT = t;
+      bestIdx = i;
+    }
+  }
+
+  if (bestIdx === -1) {
+    state.selectedAtom = null;
+  } else {
+    const b3 = bestIdx * 3;
+    state.selectedAtom = {
+      sourceIndex: sceneAtoms.sourceIndex[bestIdx],
+      atomId: sceneAtoms.atomId[bestIdx],
+      hasAtomIds: sceneAtoms.hasAtomIds,
+      species: frame.speciesTable[sceneAtoms.speciesIndex[bestIdx]] ?? "?",
+      replica: [
+        sceneAtoms.replicaShift[b3],
+        sceneAtoms.replicaShift[b3 + 1],
+        sceneAtoms.replicaShift[b3 + 2],
+      ],
+      position: [pos[b3], pos[b3 + 1], pos[b3 + 2]],
+      radius: radii[bestIdx],
+    };
+  }
+  updateSelectionReadout();
+  state.needsRender = true;
 }
 
 function updatePlaybackButtons() {
@@ -269,15 +428,18 @@ function rebuildGeometry() {
   const sceneAtoms = buildSceneAtoms(frame, state.speciesConfig, {
     vdwRadius: state.vdwRadius,
     wrap: state.wrap && boxOk,
+    shift: boxOk ? state.shift : [0, 0, 0],
     dimImages: state.dimImages,
     supercell: sc,
   });
+  state.lastSceneAtoms = sceneAtoms;
 
   state.renderer.showVdw = state.showVdw;
   state.renderer.showBonds = state.showBonds;
   state.renderer.showBox = state.showBox;
   state.renderer.bondRadius = state.bondRadius;
   state.renderer.uploadAtoms(sceneAtoms);
+  syncSelectionFromScene(sceneAtoms, frame);
 
   if (state.showBonds) {
     const bonds = buildDynamicBonds(sceneAtoms, state.bondCutoff);
@@ -443,15 +605,42 @@ function bindCameraControls() {
   let mode = null; // "orbit" | "pan"
   let lastX = 0;
   let lastY = 0;
+  let downX = 0;
+  let downY = 0;
+  let downButton = -1;
+  let downAlt = false;
+  let movedDist = 0;
 
-  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  const preventContext = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+  };
+  // Suppress browser context menu on both canvas and viewport wrapper during right-drag pan.
+  canvas.addEventListener("contextmenu", preventContext, { capture: true });
+  ui.viewport.addEventListener("contextmenu", preventContext, { capture: true });
+  window.addEventListener(
+    "contextmenu",
+    (e) => {
+      if (mode === "pan" || e.target === canvas || ui.viewport.contains(e.target)) {
+        e.preventDefault();
+      }
+    },
+    { capture: true },
+  );
 
   canvas.addEventListener("pointerdown", (e) => {
     canvas.setPointerCapture(e.pointerId);
     lastX = e.clientX;
     lastY = e.clientY;
+    downX = e.clientX;
+    downY = e.clientY;
+    downButton = e.button;
+    downAlt = e.altKey;
+    movedDist = 0;
+
     if (e.button === 2 || e.button === 1 || (e.button === 0 && e.shiftKey)) {
       mode = "pan";
+      if (e.button === 2) e.preventDefault();
     } else if (e.button === 0) {
       mode = "orbit";
     }
@@ -463,6 +652,7 @@ function bindCameraControls() {
     const dy = e.clientY - lastY;
     lastX = e.clientX;
     lastY = e.clientY;
+    movedDist += Math.hypot(dx, dy);
     if (mode === "orbit") {
       state.camera.orbit(dx, dy);
     } else {
@@ -471,8 +661,17 @@ function bindCameraControls() {
     state.needsRender = true;
   });
 
-  const endDrag = () => {
+  const endDrag = (e) => {
+    const isClickPick =
+      e &&
+      e.type === "pointerup" &&
+      downButton === 0 &&
+      (downAlt || movedDist < 5);
     mode = null;
+    downButton = -1;
+    if (isClickPick) {
+      pickAtomAtClientPoint(downX, downY);
+    }
   };
   canvas.addEventListener("pointerup", endDrag);
   canvas.addEventListener("pointercancel", endDrag);
@@ -594,6 +793,33 @@ function bindUiControls() {
     rebuildGeometry();
   });
 
+  const shiftControls = [
+    [0, ui.shiftARange, ui.shiftAVal],
+    [1, ui.shiftBRange, ui.shiftBVal],
+    [2, ui.shiftCRange, ui.shiftCVal],
+  ];
+  for (const [axis, rangeEl, valEl] of shiftControls) {
+    rangeEl.addEventListener("input", () => {
+      const v = Math.max(0, Math.min(1, parseFloat(rangeEl.value) || 0));
+      state.shift[axis] = v;
+      valEl.textContent = v.toFixed(2);
+      // Auto-enable wrapping when applying a fractional shift so border reactions recenter immediately.
+      if (v > 0 && !state.wrap) {
+        state.wrap = true;
+        ui.chkWrap.checked = true;
+      }
+      rebuildGeometry();
+    });
+  }
+
+  ui.btnShiftReset.addEventListener("click", () => {
+    state.shift = [0, 0, 0];
+    syncShiftInputs();
+    rebuildGeometry();
+  });
+
+  ui.btnFocusAtom.addEventListener("click", () => focusSelectedAtom());
+
   const scFields = [
     ["aMin", ui.scAMin, "aMax"],
     ["aMax", ui.scAMax, "aMin"],
@@ -670,8 +896,9 @@ function bindUiControls() {
     state.stride = s;
     ui.strideInput.value = String(s);
     updateStrideChips();
-    if (state.playDir !== 0 && state.cache) {
-      state.cache.maybePrefetch(state.currentIdx, state.stride, state.playDir);
+    if (state.cache) {
+      // Immediately prefetch a TVB1 batch aligned with the new stride even when paused.
+      state.cache.prefetchForStride(state.currentIdx, state.stride, state.playDir || 1);
     }
   };
   ui.strideInput.addEventListener("change", () => applyStride(ui.strideInput.value));
@@ -720,12 +947,16 @@ function bindUiControls() {
       goToFrame(state.nFrames - 1, { prefetchDir: -1 });
     } else if (e.key === "r" || e.key === "R") {
       fitCameraToCurrent();
+    } else if (e.key === "f" || e.key === "F") {
+      focusSelectedAtom();
     }
   });
 
   updateStrideChips();
   updatePlaybackButtons();
   syncSupercellInputs();
+  syncShiftInputs();
+  updateSelectionReadout();
 }
 
 function positionAxisLabels(labels) {
@@ -747,6 +978,7 @@ function animationLoop(now) {
       const cached = state.cache.getCached(next);
       if (cached) {
         state.lastPlayStepMs = now;
+        state.bufferingTarget = null;
         displayFrame(cached);
         if (stop) {
           setPlayDirection(0);
@@ -755,17 +987,20 @@ function animationLoop(now) {
         }
         clearBanner();
       } else {
-        // Trigger lookahead TVB1 batch and wait without dropping target index
+        // Trigger lookahead TVB1 batch and show neutral buffering badge (red banner only on real errors).
         state.cache.maybePrefetch(next, state.stride, state.playDir);
         if (state.cache.lastError) {
+          state.bufferingTarget = null;
           showBanner(`Network error: ${state.cache.lastError}`, 4000);
-        } else if (now - state.lastWaitNoticeMs > 1200) {
-          state.lastWaitNoticeMs = now;
-          showBanner(`Buffering frame ${next}...`, 1500);
+        } else {
+          state.bufferingTarget = next;
         }
       }
       updatePerfReadout();
     }
+  } else if (state.bufferingTarget !== null) {
+    state.bufferingTarget = null;
+    updatePerfReadout();
   }
 
   if (state.renderer && state.needsRender) {

@@ -3,7 +3,8 @@
 // where rows of M are a = [m0, m1, m2], b = [m3, m4, m5], c = [m6, m7, m8].
 
 const DET_EPS = 1e-8;
-const IMAGE_DIM_FACTOR = 0.42;
+const IMAGE_BRIGHTNESS = 0.52;
+const IMAGE_DESATURATE = 0.45;
 
 /**
  * Invert a 3x3 row-major matrix stored in a 9-element typed array or array.
@@ -71,6 +72,11 @@ export function buildSceneAtoms(frame, speciesConfig, opts) {
   const oz = boxM && frame.boxOrigin ? frame.boxOrigin[2] : 0;
 
   const doWrap = Boolean(opts.wrap && boxM && invM);
+  const shift = opts.shift || [0, 0, 0];
+  const sa = Number.isFinite(shift[0]) ? shift[0] : 0;
+  const sb = Number.isFinite(shift[1]) ? shift[1] : 0;
+  const scShift = Number.isFinite(shift[2]) ? shift[2] : 0;
+  const hasShift = sa !== 0 || sb !== 0 || scShift !== 0;
   const sc = boxM ? opts.supercell : { aMin: 0, aMax: 0, bMin: 0, bMax: 0, cMin: 0, cMax: 0 };
 
   // Precompute per-species visual properties for fast inner loop
@@ -106,15 +112,37 @@ export function buildSceneAtoms(frame, speciesConfig, opts) {
   const colors = new Float32Array(totalCount * 3);
   const radii = new Float32Array(totalCount);
   const isImage = new Uint8Array(totalCount);
+  const sourceIndex = new Int32Array(totalCount);
+  const speciesIndex = new Uint16Array(totalCount);
+  const atomId = new Int32Array(totalCount);
+  const replicaShift = new Int8Array(totalCount * 3);
+  const hasAtomIds = Boolean(frame.hasAtomIds && frame.atomIds);
 
   if (totalCount === 0) {
-    return { count: 0, visibleBase: 0, replicas, positions, colors, radii, isImage };
+    return {
+      count: 0,
+      visibleBase: 0,
+      replicas,
+      positions,
+      colors,
+      radii,
+      isImage,
+      sourceIndex,
+      speciesIndex,
+      atomId,
+      hasAtomIds,
+      replicaShift,
+    };
   }
 
-  // First compute primary (possibly wrapped) coordinates once
+  // First compute primary (possibly shifted/wrapped) coordinates once
   const basePos = new Float32Array(visibleBase * 3);
   const baseCol = new Float32Array(visibleBase * 3);
   const baseRad = new Float32Array(visibleBase);
+  const baseSrcIdx = new Int32Array(visibleBase);
+  const baseSpecIdx = new Uint16Array(visibleBase);
+  const baseAtomId = new Int32Array(visibleBase);
+  const srcIds = hasAtomIds ? frame.atomIds : null;
 
   let k = 0;
   for (let i = 0; i < nRaw; i++) {
@@ -124,16 +152,18 @@ export function buildSceneAtoms(frame, speciesConfig, opts) {
     let y = srcPos[i * 3 + 1];
     let z = srcPos[i * 3 + 2];
 
-    if (doWrap) {
+    if (boxM && invM && (doWrap || hasShift)) {
       const dx = x - ox;
       const dy = y - oy;
       const dz = z - oz;
-      let fx = dx * invM[0] + dy * invM[3] + dz * invM[6];
-      let fy = dx * invM[1] + dy * invM[4] + dz * invM[7];
-      let fz = dx * invM[2] + dy * invM[5] + dz * invM[8];
-      fx -= Math.floor(fx);
-      fy -= Math.floor(fy);
-      fz -= Math.floor(fz);
+      let fx = dx * invM[0] + dy * invM[3] + dz * invM[6] + sa;
+      let fy = dx * invM[1] + dy * invM[4] + dz * invM[7] + sb;
+      let fz = dx * invM[2] + dy * invM[5] + dz * invM[8] + scShift;
+      if (doWrap) {
+        fx -= Math.floor(fx);
+        fy -= Math.floor(fy);
+        fz -= Math.floor(fz);
+      }
       x = ox + fx * boxM[0] + fy * boxM[3] + fz * boxM[6];
       y = oy + fx * boxM[1] + fy * boxM[4] + fz * boxM[7];
       z = oz + fx * boxM[2] + fy * boxM[5] + fz * boxM[8];
@@ -147,6 +177,9 @@ export function buildSceneAtoms(frame, speciesConfig, opts) {
     baseCol[p3 + 1] = specG[sp];
     baseCol[p3 + 2] = specB[sp];
     baseRad[k] = specRad[sp];
+    baseSrcIdx[k] = i;
+    baseSpecIdx[k] = sp;
+    baseAtomId[k] = srcIds ? srcIds[i] : i + 1;
     k++;
   }
 
@@ -163,7 +196,7 @@ export function buildSceneAtoms(frame, speciesConfig, opts) {
         const shiftX = ia * ax + ib * bx + ic * cx;
         const shiftY = ia * ay + ib * by + ic * cy;
         const shiftZ = ia * az + ib * bz + ic * cz;
-        const dim = img && dimImages ? IMAGE_DIM_FACTOR : 1.0;
+        const doDim = img && dimImages;
 
         for (let i = 0; i < visibleBase; i++) {
           const b3 = i * 3;
@@ -171,18 +204,48 @@ export function buildSceneAtoms(frame, speciesConfig, opts) {
           positions[o3] = basePos[b3] + shiftX;
           positions[o3 + 1] = basePos[b3 + 1] + shiftY;
           positions[o3 + 2] = basePos[b3 + 2] + shiftZ;
-          colors[o3] = baseCol[b3] * dim;
-          colors[o3 + 1] = baseCol[b3 + 1] * dim;
-          colors[o3 + 2] = baseCol[b3 + 2] * dim;
-          radii[out] = img && dimImages ? baseRad[i] * 0.88 : baseRad[i];
+
+          let r = baseCol[b3];
+          let g = baseCol[b3 + 1];
+          let b = baseCol[b3 + 2];
+          if (doDim) {
+            // Pure RGB desaturation + darkening while keeping geometry 100% opaque.
+            const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            r = (r + (lum - r) * IMAGE_DESATURATE) * IMAGE_BRIGHTNESS;
+            g = (g + (lum - g) * IMAGE_DESATURATE) * IMAGE_BRIGHTNESS;
+            b = (b + (lum - b) * IMAGE_DESATURATE) * IMAGE_BRIGHTNESS;
+          }
+          colors[o3] = r;
+          colors[o3 + 1] = g;
+          colors[o3 + 2] = b;
+          radii[out] = doDim ? baseRad[i] * 0.9 : baseRad[i];
           isImage[out] = img ? 1 : 0;
+          sourceIndex[out] = baseSrcIdx[i];
+          speciesIndex[out] = baseSpecIdx[i];
+          atomId[out] = baseAtomId[i];
+          replicaShift[o3] = ia;
+          replicaShift[o3 + 1] = ib;
+          replicaShift[o3 + 2] = ic;
           out++;
         }
       }
     }
   }
 
-  return { count: totalCount, visibleBase, replicas, positions, colors, radii, isImage };
+  return {
+    count: totalCount,
+    visibleBase,
+    replicas,
+    positions,
+    colors,
+    radii,
+    isImage,
+    sourceIndex,
+    speciesIndex,
+    atomId,
+    hasAtomIds,
+    replicaShift,
+  };
 }
 
 const BOX_EDGES = [

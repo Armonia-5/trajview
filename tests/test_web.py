@@ -140,3 +140,150 @@ def test_pyproject_keeps_minimal_deps_and_web_package_data() -> None:
     pkg_data = data["tool"]["setuptools"]["package-data"]["trajview.web"]
     for pattern in ("*.html", "*.css", "*.js"):
         assert pattern in pkg_data
+
+
+def test_web_ui_fixes_markers() -> None:
+    index_html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+    app_js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+    renderer_js = (WEB_DIR / "renderer.js").read_text(encoding="utf-8")
+
+    for label in ("Shift a", "Shift b", "Shift c", "Focus (F)", "statusBadge"):
+        assert label in index_html
+    assert "contextmenu" in app_js
+    assert "prefetchForStride" in app_js
+    assert "gl.disable(gl.BLEND)" in renderer_js
+    assert "gl.depthMask(true)" in renderer_js
+    assert "gl.frontFace(gl.CCW)" in renderer_js
+    assert "cross(right, up)" in renderer_js
+
+
+def test_web_geometry_pbc_shift_and_bonds_logic() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not found in PATH")
+
+    renderer_url = (WEB_DIR / "renderer.js").resolve().as_uri()
+    pbc_url = (WEB_DIR / "pbc.js").resolve().as_uri()
+    bonds_url = (WEB_DIR / "bonds.js").resolve().as_uri()
+
+    script = f"""
+import assert from "node:assert/strict";
+import {{ buildUvSphere, buildUnitCylinder }} from {renderer_url!r};
+import {{ buildSceneAtoms }} from {pbc_url!r};
+import {{ buildDynamicBonds }} from {bonds_url!r};
+
+// 1. Outward CCW winding check for sphere triangles
+const sph = buildUvSphere(16, 10);
+let sphChecked = 0;
+for (let i = 0; i < sph.indices.length; i += 3) {{
+  const i0 = sph.indices[i] * 3;
+  const i1 = sph.indices[i + 1] * 3;
+  const i2 = sph.indices[i + 2] * 3;
+  const p0 = [sph.positions[i0], sph.positions[i0 + 1], sph.positions[i0 + 2]];
+  const p1 = [sph.positions[i1], sph.positions[i1 + 1], sph.positions[i1 + 2]];
+  const p2 = [sph.positions[i2], sph.positions[i2 + 1], sph.positions[i2 + 2]];
+  const e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+  const e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+  const nx = e1[1] * e2[2] - e1[2] * e2[1];
+  const ny = e1[2] * e2[0] - e1[0] * e2[2];
+  const nz = e1[0] * e2[1] - e1[1] * e2[0];
+  const area = Math.hypot(nx, ny, nz);
+  if (area < 1e-8) continue;
+  const cx = (p0[0] + p1[0] + p2[0]) / 3;
+  const cy = (p0[1] + p1[1] + p2[1]) / 3;
+  const cz = (p0[2] + p1[2] + p2[2]) / 3;
+  assert.ok(nx * cx + ny * cy + nz * cz > 0, `Inward sphere triangle at ${{i}}`);
+  sphChecked++;
+}}
+assert.ok(sphChecked > 100);
+
+// 2. Outward CCW winding check for cylinder side triangles (radial dot > 0)
+const cyl = buildUnitCylinder(12);
+let cylChecked = 0;
+for (let i = 0; i < cyl.indices.length; i += 3) {{
+  const i0 = cyl.indices[i] * 3;
+  const i1 = cyl.indices[i + 1] * 3;
+  const i2 = cyl.indices[i + 2] * 3;
+  const p0 = [cyl.positions[i0], cyl.positions[i0 + 1], cyl.positions[i0 + 2]];
+  const p1 = [cyl.positions[i1], cyl.positions[i1 + 1], cyl.positions[i1 + 2]];
+  const p2 = [cyl.positions[i2], cyl.positions[i2 + 1], cyl.positions[i2 + 2]];
+  const e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+  const e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+  const nx = e1[1] * e2[2] - e1[2] * e2[1];
+  const ny = e1[2] * e2[0] - e1[0] * e2[2];
+  const nz = e1[0] * e2[1] - e1[1] * e2[0];
+  const cx = (p0[0] + p1[0] + p2[0]) / 3;
+  const cz = (p0[2] + p1[2] + p2[2]) / 3;
+  assert.ok(nx * cx + nz * cz > 0, `Inward cylinder triangle at ${{i}}`);
+  cylChecked++;
+}}
+assert.equal(cylChecked, 48);
+
+// 3. Fractional shift + wrap + atom metadata + opaque RGB dimming
+const frame = {{
+  nAtoms: 2,
+  hasBox: true,
+  hasAtomIds: true,
+  atomIds: new Int32Array([101, 202]),
+  boxOrigin: new Float32Array([0, 0, 0]),
+  boxMatrix: new Float32Array([10, 0, 0, 0, 10, 0, 0, 0, 10]),
+  speciesTable: ["O", "H"],
+  speciesIndices: new Uint16Array([0, 1]),
+  positions: new Float32Array([0.2, 5.0, 5.0, 9.5, 5.0, 5.0]), // frac a = 0.02 and 0.95
+}};
+const cfg = new Map([
+  ["O", {{ visible: true, rgb: [1, 0, 0], radiusScale: 1.0 }}],
+  ["H", {{ visible: true, rgb: [1, 1, 1], radiusScale: 1.0 }}],
+]);
+const shifted = buildSceneAtoms(frame, cfg, {{
+  vdwRadius: 0.3,
+  wrap: true,
+  shift: [0.5, 0, 0],
+  dimImages: true,
+  supercell: {{ aMin: 0, aMax: 0, bMin: 0, bMax: 0, cMin: 0, cMax: 0 }},
+}});
+assert.ok(Math.abs(shifted.positions[0] - 5.2) < 1e-4, `got ${{shifted.positions[0]}}`);
+assert.ok(Math.abs(shifted.positions[3] - 4.5) < 1e-4, `got ${{shifted.positions[3]}}`);
+assert.equal(shifted.atomId[0], 101);
+assert.equal(shifted.atomId[1], 202);
+assert.equal(shifted.sourceIndex[1], 1);
+
+// 4. Spatial hash DynamicBonds across PBC wrap and consecutive calls (no stale state)
+const b1 = buildDynamicBonds(shifted, 1.8);
+assert.equal(b1.count, 1);
+
+const farFrame = {{
+  ...frame,
+  positions: new Float32Array([0.0, 0.0, 0.0, 5.0, 5.0, 5.0]),
+}};
+const farAtoms = buildSceneAtoms(farFrame, cfg, {{
+  vdwRadius: 0.3,
+  wrap: false,
+  shift: [0, 0, 0],
+  dimImages: true,
+  supercell: {{ aMin: 0, aMax: 0, bMin: 0, bMax: 0, cMin: 0, cMax: 0 }},
+}});
+const b2 = buildDynamicBonds(farAtoms, 1.8);
+assert.equal(b2.count, 0);
+
+const repAtoms = buildSceneAtoms(frame, cfg, {{
+  vdwRadius: 0.3,
+  wrap: true,
+  shift: [0, 0, 0],
+  dimImages: true,
+  supercell: {{ aMin: -1, aMax: 0, bMin: 0, bMax: 0, cMin: 0, cMax: 0 }},
+}});
+// Image atom colors must be darkened/desaturated RGB (not identical to primary red [1,0,0])
+assert.equal(repAtoms.isImage[0], 1);
+assert.ok(repAtoms.colors[0] < 0.8 && repAtoms.colors[1] > 0.0);
+const b3 = buildDynamicBonds(repAtoms, 1.8);
+assert.equal(b3.count, 1);
+"""
+    proc = subprocess.run(
+        [node, "--input-type=module"],
+        input=script,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"JS logic test failed:\n{proc.stdout}\n{proc.stderr}"

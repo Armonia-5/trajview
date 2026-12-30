@@ -16,6 +16,7 @@
         <span id="metaAtoms" class="meta-pill subtle">0 atoms</span>
       </div>
       <div class="tb-right">
+        <span id="statusBadge" class="meta-pill subtle mono hidden">Buffering</span>
         <span id="metaPerf" class="meta-pill mono">FPS: -- | Cache: 0 (0.0 MiB)</span>
         <button id="btnDepthCue" class="tb-btn" type="button" title="Toggle depth cue fog">DepthCue: Off</button>
         <button id="btnTheme" class="tb-btn" type="button" title="Toggle dark/light background">Theme: Dark</button>
@@ -95,6 +96,27 @@
               <input id="chkDimImages" type="checkbox" checked>
               <span>Dim images</span>
             </label>
+            <div class="shift-group">
+              <div class="shift-header">
+                <span>Fractional shift</span>
+                <button id="btnShiftReset" class="chip" type="button" title="Reset fractional shift to 0">Reset</button>
+              </div>
+              <label class="shift-row">
+                <span class="axis-tag ax-a">Shift a</span>
+                <input id="shiftARange" type="range" min="0" max="1" step="0.01" value="0">
+                <span id="shiftAVal" class="shift-val mono">0.00</span>
+              </label>
+              <label class="shift-row">
+                <span class="axis-tag ax-b">Shift b</span>
+                <input id="shiftBRange" type="range" min="0" max="1" step="0.01" value="0">
+                <span id="shiftBVal" class="shift-val mono">0.00</span>
+              </label>
+              <label class="shift-row">
+                <span class="axis-tag ax-c">Shift c</span>
+                <input id="shiftCRange" type="range" min="0" max="1" step="0.01" value="0">
+                <span id="shiftCVal" class="shift-val mono">0.00</span>
+              </label>
+            </div>
             <div class="sc-grid">
               <span>Axis</span><span>Min</span><span>Max</span>
               <span class="axis-tag ax-a">a</span>
@@ -146,6 +168,8 @@
         <div class="pb-group">
           <span class="mono" id="readoutTimestep">Timestep: --</span>
           <span class="mono" id="readoutAtoms">Atoms: --</span>
+          <span class="mono selection-info" id="selectionReadout">Sel: none (click atom)</span>
+          <button id="btnFocusAtom" class="chip" type="button" title="Center camera on selected atom (F)" disabled>Focus (F)</button>
         </div>
 
         <div class="pb-group">

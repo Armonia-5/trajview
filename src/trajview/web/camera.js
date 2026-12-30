@@ -126,6 +126,33 @@ export class OrbitCamera {
   }
 
   /**
+   * Center orbit target on a world-space point, preserving orientation.
+   */
+  focusOn(point, suggestedRadius = null) {
+    this.target = [point[0], point[1], point[2]];
+    if (suggestedRadius !== null && Number.isFinite(suggestedRadius) && suggestedRadius > 0) {
+      const desired = (suggestedRadius / Math.sin(FOV_Y * 0.5)) * 1.15;
+      this.distance = Math.max(this.minDistance, Math.min(this.distance, desired));
+    }
+  }
+
+  /**
+   * Cast a world-space unit picking ray from normalized device coordinates [-1, 1].
+   */
+  screenPointToRay(ndcX, ndcY, aspect) {
+    const { eye, forward, right, up } = this.getBasis();
+    const tanHalfFov = Math.tan(FOV_Y * 0.5);
+    const sx = ndcX * Math.max(0.1, aspect) * tanHalfFov;
+    const sy = ndcY * tanHalfFov;
+    const dir = normalize3([
+      forward[0] + right[0] * sx + up[0] * sy,
+      forward[1] + right[1] * sx + up[1] * sy,
+      forward[2] + right[2] * sx + up[2] * sy,
+    ]);
+    return { origin: eye, dir };
+  }
+
+  /**
    * Return column-major 4x4 perspective projection matrix.
    */
   getProjectionMatrix(aspect) {

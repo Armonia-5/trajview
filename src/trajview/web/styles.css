@@ -155,15 +155,68 @@ html, body {
   top: 10px;
   left: 50%;
   transform: translateX(-50%);
-  background: rgba(21, 27, 35, 0.92);
-  border: 1px solid var(--warn);
-  color: var(--warn);
+  background: rgba(34, 18, 22, 0.94);
+  border: 1px solid var(--danger);
+  color: var(--danger);
   padding: 5px 12px;
   border-radius: 5px;
   font-size: 12px;
   pointer-events: none;
   max-width: 80%;
   text-align: center;
+}
+
+#statusBadge.active {
+  color: #74c0fc;
+  border-color: rgba(34, 139, 230, 0.65);
+}
+
+.selection-info {
+  color: #ffd43b;
+  max-width: 340px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shift-group {
+  margin: 7px 0;
+  padding: 6px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.shift-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-dim);
+  margin-bottom: 4px;
+}
+
+.shift-row {
+  display: grid;
+  grid-template-columns: 46px 1fr 34px;
+  align-items: center;
+  gap: 5px;
+  margin: 3px 0;
+  font-size: 11px;
+}
+
+.shift-row input[type="range"] {
+  width: 100%;
+}
+
+.shift-val {
+  text-align: right;
+  color: var(--text-dim);
+}
+
+.chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .fatal {

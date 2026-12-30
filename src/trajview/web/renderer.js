@@ -53,7 +53,7 @@ void main() {
   vec3 up = len > 1e-6 ? axis / len : vec3(0.0, 1.0, 0.0);
   vec3 helper = abs(up.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
   vec3 right = normalize(cross(helper, up));
-  vec3 forward = cross(up, right);
+  vec3 forward = cross(right, up);
 
   vec3 local = right * (aVertPos.x * uBondRadius)
              + up * (aVertPos.y * len)
@@ -236,7 +236,7 @@ function createProgram(gl, vsSource, fsSource) {
   return prog;
 }
 
-function buildUvSphere(slices = 20, stacks = 14) {
+export function buildUvSphere(slices = 20, stacks = 14) {
   const positions = [];
   const normals = [];
   const indices = [];
@@ -260,8 +260,9 @@ function buildUvSphere(slices = 20, stacks = 14) {
     for (let sl = 0; sl < slices; sl++) {
       const a = st * stride + sl;
       const b = a + stride;
-      indices.push(a, b, a + 1);
-      indices.push(b, b + 1, a + 1);
+      // Outward CCW winding matching gl.frontFace(gl.CCW) + gl.cullFace(gl.BACK).
+      indices.push(a, a + 1, b);
+      indices.push(b, a + 1, b + 1);
     }
   }
 
@@ -272,7 +273,7 @@ function buildUvSphere(slices = 20, stacks = 14) {
   };
 }
 
-function buildUnitCylinder(sides = 12) {
+export function buildUnitCylinder(sides = 12) {
   const positions = [];
   const normals = [];
   const indices = [];
@@ -291,20 +292,20 @@ function buildUnitCylinder(sides = 12) {
   }
 
   const stride = sides + 1;
-  // Bottom half: ring 0 -> ring 1
+  // Bottom half: ring 0 -> ring 1 (outward CCW with right-handed BOND_VS basis)
   for (let s = 0; s < sides; s++) {
     const a = s;
     const b = a + stride;
-    indices.push(a, a + 1, b);
-    indices.push(b, a + 1, b + 1);
+    indices.push(a, b, a + 1);
+    indices.push(b, b + 1, a + 1);
   }
   // Top half: ring 2 -> ring 3
   const base = 2 * stride;
   for (let s = 0; s < sides; s++) {
     const a = base + s;
     const b = a + stride;
-    indices.push(a, a + 1, b);
-    indices.push(b, a + 1, b + 1);
+    indices.push(a, b, a + 1);
+    indices.push(b, b + 1, a + 1);
   }
 
   return {
@@ -343,6 +344,7 @@ export class MolecularRenderer {
     this.bondCount = 0;
     this.primaryBoxVerts = 0;
     this.imageBoxVerts = 0;
+    this.selectionVerts = 0;
     this.bgColor = [17 / 255, 22 / 255, 29 / 255]; // #11161d
     this.isLightTheme = false;
     this.depthCue = false;
@@ -361,9 +363,12 @@ export class MolecularRenderer {
     this._initAxesBuffers();
 
     gl.enable(gl.DEPTH_TEST);
-    gl.enable(gl.BLEND);
+    gl.depthFunc(gl.LEQUAL);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.enable(gl.CULL_FACE);
+    gl.frontFace(gl.CCW);
     gl.cullFace(gl.BACK);
 
     this.resize();
@@ -521,6 +526,14 @@ export class MolecularRenderer {
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
     gl.bindVertexArray(null);
+
+    this.selectionVao = gl.createVertexArray();
+    gl.bindVertexArray(this.selectionVao);
+    this.selectionBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.selectionBuf);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
   }
 
   _initAxesBuffers() {
@@ -625,10 +638,39 @@ export class MolecularRenderer {
     }
   }
 
+  uploadSelectionMarker(pos, radius) {
+    const gl = this.gl;
+    if (!pos) {
+      this.selectionVerts = 0;
+      return;
+    }
+    const [x, y, z] = pos;
+    const r = Math.max(0.28, radius * 1.45);
+    // Wireframe octahedron around the selected atom
+    const verts = new Float32Array([
+      x + r, y, z,  x, y + r, z,
+      x, y + r, z,  x - r, y, z,
+      x - r, y, z,  x, y - r, z,
+      x, y - r, z,  x + r, y, z,
+      x + r, y, z,  x, y, z + r,
+      x - r, y, z,  x, y, z + r,
+      x, y + r, z,  x, y, z + r,
+      x, y - r, z,  x, y, z + r,
+      x + r, y, z,  x, y, z - r,
+      x - r, y, z,  x, y, z - r,
+      x, y + r, z,  x, y, z - r,
+      x, y - r, z,  x, y, z - r,
+    ]);
+    this.selectionVerts = verts.length / 3;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.selectionBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, verts, gl.DYNAMIC_DRAW);
+  }
+
   render(camera) {
     const gl = this.gl;
     gl.viewport(0, 0, this.width, this.height);
     gl.clearColor(this.bgColor[0], this.bgColor[1], this.bgColor[2], 1.0);
+    gl.depthMask(true);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
     const aspect = this.width / Math.max(1, this.height);
@@ -637,6 +679,14 @@ export class MolecularRenderer {
     const fogNear = Math.max(0.1, camera.distance - camera.sceneRadius * 0.6);
     const fogFar = camera.distance + camera.sceneRadius * 1.9;
     const cueFlag = this.depthCue ? 1 : 0;
+
+    // Strictly opaque pass for spheres and bonds: depth write ON, blending OFF, CCW back-face culling
+    gl.disable(gl.BLEND);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthMask(true);
+    gl.enable(gl.CULL_FACE);
+    gl.frontFace(gl.CCW);
+    gl.cullFace(gl.BACK);
 
     if (this.showVdw && this.atomCount > 0) {
       gl.useProgram(this.sphereProg);
@@ -675,12 +725,15 @@ export class MolecularRenderer {
       );
     }
 
-    if (this.showBox) {
+    // Translucent line pass only for wireframe box / replica guides / selection marker
+    if ((this.showBox && (this.imageBoxVerts > 0 || this.primaryBoxVerts > 0)) || this.selectionVerts > 0) {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       gl.useProgram(this.boxProg);
       gl.uniformMatrix4fv(this.boxLoc.uView, false, view);
       gl.uniformMatrix4fv(this.boxLoc.uProj, false, proj);
 
-      if (this.imageBoxVerts > 0) {
+      if (this.showBox && this.imageBoxVerts > 0) {
         gl.uniform4f(
           this.boxLoc.uColor,
           this.isLightTheme ? 0.35 : 0.65,
@@ -692,7 +745,7 @@ export class MolecularRenderer {
         gl.drawArrays(gl.LINES, 0, this.imageBoxVerts);
       }
 
-      if (this.primaryBoxVerts > 0) {
+      if (this.showBox && this.primaryBoxVerts > 0) {
         gl.uniform4f(
           this.boxLoc.uColor,
           this.isLightTheme ? 0.12 : 0.86,
@@ -703,6 +756,21 @@ export class MolecularRenderer {
         gl.bindVertexArray(this.primaryBoxVao);
         gl.drawArrays(gl.LINES, 0, this.primaryBoxVerts);
       }
+
+      if (this.selectionVerts > 0) {
+        gl.uniform4f(
+          this.boxLoc.uColor,
+          this.isLightTheme ? 0.95 : 1.0,
+          this.isLightTheme ? 0.52 : 0.84,
+          0.12,
+          0.95,
+        );
+        gl.bindVertexArray(this.selectionVao);
+        gl.drawArrays(gl.LINES, 0, this.selectionVerts);
+      }
+
+      gl.disable(gl.BLEND);
+      gl.depthMask(true);
     }
 
     // Lower-left XYZ axes triad synced with camera rotation (vmd.rc: axes location lowerleft)
@@ -715,7 +783,7 @@ export class MolecularRenderer {
     gl.useProgram(this.axesProg);
     gl.uniformMatrix4fv(this.axesLoc.uView, false, rot);
     gl.uniformMatrix4fv(this.axesLoc.uProj, false, this.axesProj);
-    gl.uniform1f(this.axesLoc.uAlpha, 0.95);
+    gl.uniform1f(this.axesLoc.uAlpha, 1.0);
     gl.bindVertexArray(this.axesVao);
     gl.drawArrays(gl.LINES, 0, 6);
 
