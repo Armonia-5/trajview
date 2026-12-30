@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trajview"
+version = "0.1.0"
+description = "Lightweight lazy trajectory viewer backend for HPC"
+requires-python = ">=3.10"
+dependencies = ["numpy"]
+
+[project.scripts]
+trajview = "trajview.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
