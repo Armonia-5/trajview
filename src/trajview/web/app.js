@@ -11,10 +11,13 @@ import {
   composeExportCanvas,
   computeVideoBitrate,
   getAvailableVideoFormats,
+  isWebCodecsSupported,
   pickVideoMimeType,
+  pickWebCodecsH264Config,
   resolveExportDimensions,
   triggerBlobDownload,
 } from "./export.js";
+import { Mp4Muxer } from "./mp4muxer.js";
 import {
   BondMonitor,
   evaluateMonitoredBonds,
@@ -225,9 +228,12 @@ const state = {
   exportCancelRequested: false,
   exportAbortController: null,
   activeRecorder: null,
+  activeEncoder: null,
   activeStream: null,
   exportFormats: null,
   videoMime: null,
+  webCodecsConfig: null,
+  formatProbeToken: 0,
 };
 
 function showBanner(message, durationMs = 4000) {
@@ -1449,29 +1455,69 @@ function setExportUiLocked(locked) {
   ui.btnCancelVideo.disabled = false;
 }
 
-function syncVideoFormatSelector() {
+function getCurrentVideoExportSettings() {
+  const fps = Math.max(1, Math.min(60, parseInt(ui.vidFps.value || "30", 10) || 30));
+  const bitrateMode = ui.vidBitrate.value || "auto";
+  const maxDims = state.renderer ? state.renderer.getMaxExportDims() : null;
+  const dims = resolveExportDimensions(
+    ui.vidResolution.value || "1080p",
+    "video",
+    ui.canvas.width,
+    ui.canvas.height,
+    maxDims,
+  );
+  const bps = computeVideoBitrate(dims.width, dims.height, bitrateMode);
+  return { fps, bitrateMode, dims, bps };
+}
+
+async function syncVideoFormatSelector() {
+  const token = ++state.formatProbeToken;
   const formats = getAvailableVideoFormats();
   state.exportFormats = formats;
+  const { fps, dims, bps } = getCurrentVideoExportSettings();
+
+  let wcConfig = null;
+  if (isWebCodecsSupported()) {
+    wcConfig = await pickWebCodecsH264Config(dims.width, dims.height, fps, bps);
+  }
+  if (token !== state.formatProbeToken) {
+    return;
+  }
+  state.webCodecsConfig = wcConfig;
 
   const mp4Opt = ui.vidFormat.querySelector('option[value="mp4"]');
   const webmOpt = ui.vidFormat.querySelector('option[value="webm"]');
-  if (mp4Opt) mp4Opt.disabled = !formats.mp4;
+  if (mp4Opt) mp4Opt.disabled = !wcConfig;
   if (webmOpt) webmOpt.disabled = !formats.webm;
 
-  if (ui.vidFormat.value === "mp4" && !formats.mp4) {
+  if (ui.vidFormat.value === "mp4" && !wcConfig) {
     ui.vidFormat.value = "auto";
   } else if (ui.vidFormat.value === "webm" && !formats.webm) {
     ui.vidFormat.value = "auto";
   }
 
-  state.videoMime = pickVideoMimeType(null, ui.vidFormat.value);
-  if (state.videoMime) {
-    ui.videoFormatInfo.textContent = `Codec: ${state.videoMime.label} (${state.videoMime.mimeType})`;
+  const chosen = ui.vidFormat.value || "auto";
+  const useWebCodecs = Boolean(wcConfig && (chosen === "auto" || chosen === "mp4"));
+  const bpsMbps = (bps / 1_000_000).toFixed(0);
+
+  if (useWebCodecs) {
+    state.videoMime = null;
+    const hwTag =
+      wcConfig.hardwareAcceleration === "prefer-software" ? "sw" : "auto-hw";
+    ui.videoFormatInfo.textContent =
+      `Engine: WebCodecs MP4 H.264 (${wcConfig.codec}, ${hwTag}, ${dims.width}\u00d7${dims.height} @ ${bpsMbps} Mbps)`;
+    ui.videoFormatInfo.classList.remove("warn");
+    ui.btnExportVideo.disabled = state.nFrames === 0;
+  } else if (formats.webm && (chosen === "auto" || chosen === "webm")) {
+    state.videoMime = formats.webm;
+    ui.videoFormatInfo.textContent =
+      `Engine: MediaRecorder fallback (${formats.webm.label}, ${formats.webm.mimeType})`;
     ui.videoFormatInfo.classList.remove("warn");
     ui.btnExportVideo.disabled = state.nFrames === 0;
   } else {
+    state.videoMime = null;
     ui.videoFormatInfo.textContent =
-      "Video export unavailable: MediaRecorder does not support MP4/WebM in this browser.";
+      "Video export unavailable: neither WebCodecs H.264 nor MediaRecorder WebM is supported in this browser.";
     ui.videoFormatInfo.classList.add("warn");
     ui.btnExportVideo.disabled = true;
   }
@@ -1649,6 +1695,16 @@ function cancelActiveVideoExport() {
       // Ignore abort errors
     }
   }
+  if (state.activeEncoder) {
+    try {
+      if (state.activeEncoder.state !== "closed") {
+        state.activeEncoder.close();
+      }
+    } catch {
+      // Ignore teardown errors
+    }
+    state.activeEncoder = null;
+  }
   if (state.activeRecorder && state.activeRecorder.state !== "inactive") {
     try {
       state.activeRecorder.stop();
@@ -1665,39 +1721,297 @@ function cancelActiveVideoExport() {
   }
 }
 
-async function runVideoExport() {
-  if (!state.renderer || !state.cache || state.nFrames === 0 || state.exporting) return;
-  const mime = pickVideoMimeType(null, ui.vidFormat.value || "auto");
-  state.videoMime = mime;
-  if (!mime || typeof MediaRecorder === "undefined") {
-    showBanner("Video export is not supported in this browser (no MediaRecorder MIME).", 5000);
+async function prefetchExportFrames(plan, preloadedFrames, signal) {
+  const total = plan.frames.length;
+  const estBytes = state.cache.estimatedFrameBytes || (state.currentFrame?.byteLength || 4096);
+  const shouldPreload = canPreloadExportFrames(total, estBytes, EXPORT_PREFETCH_BUDGET_BYTES);
+  if (!shouldPreload) {
+    return false;
+  }
+  let fetchedCount = 0;
+  const batchSize = state.cache.computeBatchSize();
+  for (let i = 0; i < total; i++) {
+    if (state.exportCancelRequested || signal.aborted) break;
+    const idx = plan.frames[i];
+    let frame = preloadedFrames.get(idx) || state.cache.getCached(idx);
+    if (frame) {
+      preloadedFrames.set(idx, frame);
+      fetchedCount++;
+      continue;
+    }
+
+    ui.vidProgressText.textContent = `Fetching frames ${fetchedCount} / ${total}...`;
+    ui.vidProgressBar.style.width = `${((fetchedCount / total) * 45).toFixed(1)}%`;
+
+    let batch = [];
+    if (plan.direction > 0) {
+      batch = await state.cache.fetchBatchFrames(idx, batchSize, plan.stride, { signal });
+    } else {
+      const stepsBack = Math.min(batchSize - 1, Math.floor(idx / plan.stride));
+      const bStart = idx - stepsBack * plan.stride;
+      batch = await state.cache.fetchBatchFrames(bStart, stepsBack + 1, plan.stride, {
+        signal,
+      });
+    }
+    for (const f of batch) {
+      preloadedFrames.set(f.index, f);
+    }
+    frame = preloadedFrames.get(idx) || state.cache.getCached(idx);
+    if (!frame) {
+      frame = await state.cache.fetchSingle(idx, { signal });
+    }
+    preloadedFrames.set(idx, frame);
+    fetchedCount++;
+  }
+  return true;
+}
+
+async function fetchSingleExportFrame(idx, plan, preloadedFrames, i, total, signal) {
+  let frame = preloadedFrames.get(idx) || state.cache.getCached(idx);
+  if (!frame) {
+    const batchSize = state.cache.computeBatchSize();
+    ui.vidProgressText.textContent = `Fetching frame ${idx} (${i + 1}/${total})...`;
+    if (plan.direction > 0) {
+      await state.cache.fetchBatchFrames(idx, batchSize, plan.stride, { signal });
+    } else {
+      const stepsBack = Math.min(batchSize - 1, Math.floor(idx / plan.stride));
+      await state.cache.fetchBatchFrames(idx - stepsBack * plan.stride, stepsBack + 1, plan.stride, {
+        signal,
+      });
+    }
+    frame = state.cache.getCached(idx) || (await state.cache.fetchSingle(idx, { signal }));
+  }
+  return frame;
+}
+
+async function runWebCodecsVideoExport(plan, dims, fps, bps, wcConfig, includeLabels, includeTimestamp) {
+  // Offscreen canvas: WebCodecs encodes directly from VideoFrame without DOM mounting.
+  const exportCanvas = document.createElement("canvas");
+  exportCanvas.width = dims.width;
+  exportCanvas.height = dims.height;
+  const ctx = exportCanvas.getContext("2d", { alpha: false });
+  if (!ctx) {
+    showBanner("Could not create 2D canvas for WebCodecs video export.", 5000);
     return;
   }
 
-  const fps = Math.max(1, Math.min(60, parseInt(ui.vidFps.value || "30", 10) || 30));
-  const plan = buildExportFrameList(
-    ui.vidStart.value,
-    ui.vidEnd.value,
-    ui.vidStride.value,
-    state.nFrames,
+  setPlayDirection(0);
+  state.exporting = true;
+  state.exportCancelRequested = false;
+  const abortController = new AbortController();
+  state.exportAbortController = abortController;
+  const signal = abortController.signal;
+
+  const originalIdx = state.currentIdx;
+  const total = plan.frames.length;
+  const preloadedFrames = new Map();
+  let encoder = null;
+  let encoderError = null;
+  let framesEncoded = 0;
+
+  const muxer = new Mp4Muxer({
+    width: dims.width,
+    height: dims.height,
     fps,
-  );
-  if (plan.frames.length === 0) {
-    showBanner("No frames selected for video export.", 3000);
-    return;
+  });
+
+  const renderFrameToExportCanvas = (frame) => {
+    displayFrame(frame);
+    const labels = includeLabels ? collectProjectedLabels(dims.width, dims.height) : [];
+    const frameInfo = { index: frame.index, timestep: frame.timestep };
+    state.renderer.renderForExport(
+      state.camera,
+      dims.width,
+      dims.height,
+      { transparentBackground: false },
+      (glCanvas, meta) => {
+        composeExportCanvas(ctx, glCanvas, meta.width, meta.height, {
+          axisLabels: meta.axisLabels,
+          includeLabels,
+          labels,
+          includeTimestamp,
+          frameInfo,
+          isLightTheme: state.theme === "light",
+          transparentBackground: false,
+        });
+      },
+    );
+  };
+
+  setExportUiLocked(true);
+  ui.vidProgressWrap.classList.remove("hidden");
+  ui.vidProgressText.classList.remove("warn");
+  ui.vidProgressBar.style.width = "0%";
+
+  try {
+    const shouldPreload = await prefetchExportFrames(plan, preloadedFrames, signal);
+    if (state.exportCancelRequested || signal.aborted) {
+      ui.vidProgressText.textContent = "Export cancelled.";
+      return;
+    }
+
+    encoder = new VideoEncoder({
+      output: (chunk, metadata) => {
+        if (metadata?.decoderConfig?.description && !muxer.hasDescription()) {
+          muxer.setDescription(metadata.decoderConfig.description);
+        }
+        const sample = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(sample);
+        muxer.addSample(sample, chunk.type === "key");
+      },
+      error: (err) => {
+        encoderError = err?.message || String(err);
+      },
+    });
+    state.activeEncoder = encoder;
+    encoder.configure(wcConfig.config);
+
+    const basePct = shouldPreload ? 45 : 0;
+    const spanPct = 100 - basePct;
+    const frameDurationUs = Math.round(1_000_000 / fps);
+
+    for (let i = 0; i < total; i++) {
+      if (state.exportCancelRequested || signal.aborted || encoderError) {
+        break;
+      }
+
+      const idx = plan.frames[i];
+      const frame = await fetchSingleExportFrame(idx, plan, preloadedFrames, i, total, signal);
+      if (state.exportCancelRequested || signal.aborted || encoderError) {
+        break;
+      }
+
+      // Apply backpressure when the encoder queue grows past 8 frames.
+      while (
+        encoder &&
+        encoder.state === "configured" &&
+        encoder.encodeQueueSize > 8 &&
+        !state.exportCancelRequested &&
+        !signal.aborted &&
+        !encoderError
+      ) {
+        await sleepAbortable(10, signal);
+      }
+      if (state.exportCancelRequested || signal.aborted || encoderError) {
+        break;
+      }
+
+      renderFrameToExportCanvas(frame);
+
+      const timestampUs = Math.round((i * 1_000_000) / fps);
+      const vf = new VideoFrame(exportCanvas, {
+        timestamp: timestampUs,
+        duration: frameDurationUs,
+      });
+      try {
+        encoder.encode(vf, { keyFrame: i % fps === 0 });
+      } finally {
+        vf.close();
+      }
+      framesEncoded++;
+
+      const pct = basePct + ((i + 1) / total) * spanPct;
+      ui.vidProgressBar.style.width = `${pct.toFixed(1)}%`;
+      ui.vidProgressText.textContent = `Encoding MP4 frame ${i + 1} / ${total} (#${idx})`;
+
+      // Yield briefly to keep progress UI responsive and Cancel near-instant.
+      await sleepAbortable(0, signal);
+    }
+
+    if (state.exportCancelRequested || signal.aborted) {
+      ui.vidProgressText.textContent = "Export cancelled.";
+      return;
+    }
+    if (encoderError) {
+      throw new Error(encoderError);
+    }
+
+    ui.vidProgressText.textContent = "Finalizing MP4...";
+    await encoder.flush();
+    if (state.exportCancelRequested || signal.aborted) {
+      ui.vidProgressText.textContent = "Export cancelled.";
+      return;
+    }
+    if (encoderError) {
+      throw new Error(encoderError);
+    }
+    encoder.close();
+    state.activeEncoder = null;
+
+    const mp4Bytes = muxer.finalize();
+    const blob = new Blob([mp4Bytes], { type: "video/mp4" });
+    const durationSec = Number((muxer.sampleCount / fps).toFixed(3));
+    const bitrateMbps = Number((bps / 1_000_000).toFixed(2));
+    console.info("[TrajView Export]", {
+      engine: "webcodecs-mp4",
+      codec: wcConfig.codec,
+      resolution: `${dims.width}x${dims.height}`,
+      fps,
+      bitrateMbps,
+      framesEncoded,
+      durationSec,
+      totalBytes: blob.size,
+    });
+
+    const filename = buildExportFilename(state.info?.filename || "trajectory", "video", {
+      start: plan.start,
+      end: plan.end,
+      stride: plan.stride,
+      fps,
+      extension: "mp4",
+    });
+    triggerBlobDownload(blob, filename);
+    const sizeMiB = (blob.size / (1024 * 1024)).toFixed(2);
+    ui.vidProgressText.textContent = `Done: ${filename} (${sizeMiB} MiB, ${durationSec.toFixed(2)} s)`;
+    ui.vidProgressText.classList.remove("warn");
+  } catch (err) {
+    if (state.exportCancelRequested || (err && err.name === "AbortError")) {
+      ui.vidProgressText.textContent = "Export cancelled.";
+      ui.vidProgressText.classList.remove("warn");
+    } else {
+      const msg = `WebCodecs MP4 export error: ${err?.message || err}. Try switching Format to WebM (MediaRecorder fallback).`;
+      console.info("[TrajView Export]", {
+        engine: "webcodecs-mp4",
+        codec: wcConfig.codec,
+        resolution: `${dims.width}x${dims.height}`,
+        fps,
+        bitrateMbps: Number((bps / 1_000_000).toFixed(2)),
+        framesEncoded,
+        error: err?.message || String(err),
+      });
+      showBanner(msg, 6000);
+      ui.vidProgressText.textContent = msg;
+      ui.vidProgressText.classList.add("warn");
+    }
+  } finally {
+    if (encoder) {
+      try {
+        if (encoder.state !== "closed") {
+          encoder.close();
+        }
+      } catch {
+        // Ignore teardown errors
+      }
+    }
+    preloadedFrames.clear();
+    state.activeEncoder = null;
+    state.exportAbortController = null;
+    state.exporting = false;
+    state.exportCancelRequested = false;
+    setExportUiLocked(false);
+    if (state.nFrames > 0) {
+      const orig = state.cache.getCached(originalIdx);
+      if (orig) {
+        displayFrame(orig);
+      } else {
+        await goToFrame(originalIdx);
+      }
+    }
+    state.needsRender = true;
   }
+}
 
-  const includeLabels = Boolean(ui.vidIncludeLabels.checked);
-  const includeTimestamp = Boolean(ui.vidIncludeTimestamp.checked);
-  const bitrate = ui.vidBitrate.value || "auto";
-  const dims = resolveExportDimensions(
-    ui.vidResolution.value || "1080p",
-    "video",
-    ui.canvas.width,
-    ui.canvas.height,
-    state.renderer.getMaxExportDims(),
-  );
-
+async function runMediaRecorderVideoExport(plan, dims, fps, bps, mime, includeLabels, includeTimestamp) {
   const exportCanvas = document.createElement("canvas");
   exportCanvas.width = dims.width;
   exportCanvas.height = dims.height;
@@ -1735,6 +2049,7 @@ async function runVideoExport() {
     diagLogged = true;
     const totalBytes = chunks.reduce((acc, c) => acc + c.size, 0);
     console.info("[TrajView Export]", {
+      engine: "mediarecorder-fallback",
       mimeType: mime.mimeType,
       resolution: `${dims.width}x${dims.height}`,
       framesEncoded,
@@ -1777,49 +2092,10 @@ async function runVideoExport() {
   ui.vidProgressBar.style.width = "0%";
 
   try {
-    // Phase 1: Prefetch all frames into a temporary Map if within the 48 MiB budget.
-    const estBytes = state.cache.estimatedFrameBytes || (state.currentFrame?.byteLength || 4096);
-    const shouldPreload = canPreloadExportFrames(total, estBytes, EXPORT_PREFETCH_BUDGET_BYTES);
-    if (shouldPreload) {
-      let fetchedCount = 0;
-      const batchSize = state.cache.computeBatchSize();
-      for (let i = 0; i < total; i++) {
-        if (state.exportCancelRequested || signal.aborted) break;
-        const idx = plan.frames[i];
-        let frame = preloadedFrames.get(idx) || state.cache.getCached(idx);
-        if (frame) {
-          preloadedFrames.set(idx, frame);
-          fetchedCount++;
-          continue;
-        }
-
-        ui.vidProgressText.textContent = `Fetching frames ${fetchedCount} / ${total}...`;
-        ui.vidProgressBar.style.width = `${((fetchedCount / total) * 45).toFixed(1)}%`;
-
-        let batch = [];
-        if (plan.direction > 0) {
-          batch = await state.cache.fetchBatchFrames(idx, batchSize, plan.stride, { signal });
-        } else {
-          const stepsBack = Math.min(batchSize - 1, Math.floor(idx / plan.stride));
-          const bStart = idx - stepsBack * plan.stride;
-          batch = await state.cache.fetchBatchFrames(bStart, stepsBack + 1, plan.stride, {
-            signal,
-          });
-        }
-        for (const f of batch) {
-          preloadedFrames.set(f.index, f);
-        }
-        frame = preloadedFrames.get(idx) || state.cache.getCached(idx);
-        if (!frame) {
-          frame = await state.cache.fetchSingle(idx, { signal });
-        }
-        preloadedFrames.set(idx, frame);
-        fetchedCount++;
-      }
-      if (state.exportCancelRequested || signal.aborted) {
-        ui.vidProgressText.textContent = "Export cancelled.";
-        return;
-      }
+    const shouldPreload = await prefetchExportFrames(plan, preloadedFrames, signal);
+    if (state.exportCancelRequested || signal.aborted) {
+      ui.vidProgressText.textContent = "Export cancelled.";
+      return;
     }
 
     // Prime opaque background and commit frame 0 BEFORE captureStream(fps) and recorder.start().
@@ -1847,7 +2123,6 @@ async function runVideoExport() {
     stream = exportCanvas.captureStream(fps);
     state.activeStream = stream;
     const track = stream.getVideoTracks()[0] || null;
-    const bps = computeVideoBitrate(dims.width, dims.height, bitrate);
 
     try {
       recorder = new MediaRecorder(stream, {
@@ -1885,19 +2160,9 @@ async function runVideoExport() {
         break;
       }
       const idx = plan.frames[i];
-      let frame = preloadedFrames.get(idx) || state.cache.getCached(idx);
-      if (!frame) {
-        const batchSize = state.cache.computeBatchSize();
-        ui.vidProgressText.textContent = `Fetching frame ${idx} (${i + 1}/${total})...`;
-        if (plan.direction > 0) {
-          await state.cache.fetchBatchFrames(idx, batchSize, plan.stride, { signal });
-        } else {
-          const stepsBack = Math.min(batchSize - 1, Math.floor(idx / plan.stride));
-          await state.cache.fetchBatchFrames(idx - stepsBack * plan.stride, stepsBack + 1, plan.stride, {
-            signal,
-          });
-        }
-        frame = state.cache.getCached(idx) || (await state.cache.fetchSingle(idx, { signal }));
+      const hadCached = Boolean(preloadedFrames.get(idx) || state.cache.getCached(idx));
+      const frame = await fetchSingleExportFrame(idx, plan, preloadedFrames, i, total, signal);
+      if (!hadCached) {
         nextDeadline = performance.now();
       }
       if (state.exportCancelRequested || signal.aborted || recorderError) {
@@ -1962,15 +2227,10 @@ async function runVideoExport() {
     }
 
     canvasConnected = Boolean(exportCanvas.isConnected);
-    const chosenFormat = ui.vidFormat.value || "auto";
-    const hint =
-      mime.extension === "mp4" || chosenFormat === "auto"
-        ? " Try switching Format to WebM (VP9/VP8)."
-        : "";
 
     if (recorderError) {
       logExportDiag({ error: recorderError });
-      const msg = `Video encoding error (${mime.label}): ${recorderError}.${hint}`;
+      const msg = `Video encoding error (${mime.label}): ${recorderError}.`;
       ui.vidProgressText.textContent = msg;
       ui.vidProgressText.classList.add("warn");
       showBanner(msg, 6000);
@@ -1982,8 +2242,8 @@ async function runVideoExport() {
       logExportDiag({ timedOut, empty: true });
       const diag = `[chunksCount=${chunks.length}, canvasConnected=${canvasConnected}]`;
       const reason = timedOut
-        ? `Finalization timed out after 3s with empty output (${mime.label}) ${diag}.${hint}`
-        : `Encoded video is empty (0 bytes) for ${mime.label} ${diag}.${hint}`;
+        ? `Finalization timed out after 3s with empty output (${mime.label}) ${diag}.`
+        : `Encoded video is empty (0 bytes) for ${mime.label} ${diag}.`;
       ui.vidProgressText.textContent = reason;
       ui.vidProgressText.classList.add("warn");
       showBanner(reason, 6000);
@@ -2011,8 +2271,7 @@ async function runVideoExport() {
     } else {
       canvasConnected = Boolean(exportCanvas.isConnected);
       logExportDiag({ error: err?.message || String(err) });
-      const hint = mime.extension === "mp4" ? " Try switching Format to WebM (VP9/VP8)." : "";
-      const msg = `Video export error: ${err.message || err}.${hint}`;
+      const msg = `Video export error: ${err.message || err}.`;
       showBanner(msg, 6000);
       ui.vidProgressText.textContent = msg;
       ui.vidProgressText.classList.add("warn");
@@ -2054,6 +2313,53 @@ async function runVideoExport() {
   }
 }
 
+async function runVideoExport() {
+  if (!state.renderer || !state.cache || state.nFrames === 0 || state.exporting) return;
+
+  const { fps, dims, bps } = getCurrentVideoExportSettings();
+  const plan = buildExportFrameList(
+    ui.vidStart.value,
+    ui.vidEnd.value,
+    ui.vidStride.value,
+    state.nFrames,
+    fps,
+  );
+  if (plan.frames.length === 0) {
+    showBanner("No frames selected for video export.", 3000);
+    return;
+  }
+
+  const includeLabels = Boolean(ui.vidIncludeLabels.checked);
+  const includeTimestamp = Boolean(ui.vidIncludeTimestamp.checked);
+  const chosenFormat = ui.vidFormat.value || "auto";
+
+  // Primary engine: WebCodecs H.264 + pure ISO BMFF MP4 micro-muxer.
+  if ((chosenFormat === "auto" || chosenFormat === "mp4") && isWebCodecsSupported()) {
+    const wcConfig = await pickWebCodecsH264Config(dims.width, dims.height, fps, bps);
+    if (wcConfig) {
+      state.webCodecsConfig = wcConfig;
+      await runWebCodecsVideoExport(plan, dims, fps, bps, wcConfig, includeLabels, includeTimestamp);
+      return;
+    }
+    if (chosenFormat === "mp4") {
+      showBanner("WebCodecs H.264 is not supported for this resolution in this browser.", 5000);
+      return;
+    }
+  }
+
+  // Fallback engine: MediaRecorder WebM.
+  const mime = pickVideoMimeType(null, chosenFormat === "mp4" ? "auto" : "webm");
+  state.videoMime = mime;
+  if (!mime || typeof MediaRecorder === "undefined") {
+    showBanner(
+      "Video export is not supported in this browser (no WebCodecs H.264 or MediaRecorder WebM).",
+      5000,
+    );
+    return;
+  }
+  await runMediaRecorderVideoExport(plan, dims, fps, bps, mime, includeLabels, includeTimestamp);
+}
+
 function bindExportControls() {
   ui.btnQuickPng.addEventListener("click", () => exportPngSnapshot());
   ui.btnOpenExport.addEventListener("click", () => openExportModal());
@@ -2084,6 +2390,9 @@ function bindExportControls() {
   }
 
   ui.vidFormat.addEventListener("change", () => syncVideoFormatSelector());
+  ui.vidResolution.addEventListener("change", () => syncVideoFormatSelector());
+  ui.vidBitrate.addEventListener("change", () => syncVideoFormatSelector());
+  ui.vidFps.addEventListener("change", () => syncVideoFormatSelector());
 
   ui.btnExportVideo.addEventListener("click", () => {
     runVideoExport();

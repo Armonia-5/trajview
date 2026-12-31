@@ -210,16 +210,97 @@ export function buildExportFilename(baseFilename, kind, meta = {}) {
   return `${safeBase}_f${frame}_${width}x${height}.png`;
 }
 
+const WEBCODECS_H264_L42 = ["avc1.64002A", "avc1.4D002A", "avc1.42E02A"];
+const WEBCODECS_H264_L51 = ["avc1.640033", "avc1.4D0033", "avc1.42E033"];
+
+/**
+ * Return true if the browser exposes WebCodecs VideoEncoder and VideoFrame.
+ */
+export function isWebCodecsSupported() {
+  return (
+    typeof globalThis !== "undefined" &&
+    typeof globalThis.VideoEncoder === "function" &&
+    typeof globalThis.VideoEncoder.isConfigSupported === "function" &&
+    typeof globalThis.VideoFrame === "function"
+  );
+}
+
+/**
+ * Pick the best supported WebCodecs H.264 (AVCC) VideoEncoder configuration.
+ * Uses Level 4.2 for <= 1920x1080 and Level 5.1 for larger frames (e.g., high-DPI viewport).
+ * Tries hardwareAcceleration "no-preference" first, then "prefer-software".
+ */
+export async function pickWebCodecsH264Config(
+  width,
+  height,
+  fps,
+  bitrate,
+  isConfigSupported = null,
+) {
+  const checker =
+    typeof isConfigSupported === "function"
+      ? isConfigSupported
+      : isWebCodecsSupported()
+        ? (cfg) => globalThis.VideoEncoder.isConfigSupported(cfg)
+        : null;
+  if (!checker) {
+    return null;
+  }
+
+  const evenWidth = Math.max(2, Math.floor(Number(width) || 1280) & ~1);
+  const evenHeight = Math.max(2, Math.floor(Number(height) || 720) & ~1);
+  const cleanFps = Math.max(1, Math.min(60, Number(fps) || 30));
+  const cleanBitrate = Math.max(500_000, Math.round(Number(bitrate) || 10_000_000));
+  const codecs =
+    evenWidth * evenHeight <= 1920 * 1080 ? WEBCODECS_H264_L42 : WEBCODECS_H264_L51;
+
+  for (const hardwareAcceleration of ["no-preference", "prefer-software"]) {
+    for (const codec of codecs) {
+      const candidate = {
+        codec,
+        width: evenWidth,
+        height: evenHeight,
+        bitrate: cleanBitrate,
+        framerate: cleanFps,
+        hardwareAcceleration,
+        avc: { format: "avc" },
+        bitrateMode: "variable",
+        latencyMode: "quality",
+      };
+      try {
+        const res = await checker(candidate);
+        if (res && res.supported) {
+          const finalCfg = res.config
+            ? {
+                ...candidate,
+                ...res.config,
+                avc: res.config.avc || candidate.avc,
+              }
+            : candidate;
+          return {
+            codec,
+            hardwareAcceleration,
+            config: finalCfg,
+          };
+        }
+      } catch {
+        // Ignore unsupported candidate errors and try the next profile.
+      }
+    }
+  }
+  return null;
+}
+
 export function computeVideoBitrate(width, height, quality = "auto") {
   const pixels = Math.max(1, width * height);
   const isHigh = quality === "high";
+  if (pixels > 1920 * 1080) {
+    return isHigh ? 40_000_000 : 26_000_000;
+  }
   if (pixels >= 1920 * 1080) {
-    return isHigh ? 16_000_000 : 10_000_000;
+    return isHigh ? 28_000_000 : 18_000_000;
   }
-  if (pixels >= 1280 * 720) {
-    return isHigh ? 10_000_000 : 6_000_000;
-  }
-  return isHigh ? 8_000_000 : 4_500_000;
+  return isHigh ? 16_000_000 : 10_000_000;
 }
 
 function drawRoundedRect(ctx, x, y, w, h, r) {

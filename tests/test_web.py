@@ -85,6 +85,7 @@ def test_viewer_diagnostics_static_mime_and_traversal(tmp_path: Path) -> None:
             ("protocol.js", "text/javascript; charset=utf-8"),
             ("measurements.js", "text/javascript; charset=utf-8"),
             ("export.js", "text/javascript; charset=utf-8"),
+            ("mp4muxer.js", "text/javascript; charset=utf-8"),
             ("styles.css", "text/css; charset=utf-8"),
             ("index.html", "text/html; charset=utf-8"),
         ):
@@ -169,8 +170,16 @@ def test_web_ui_fixes_markers() -> None:
         "Save PNG",
         "Export Video",
         "vidFormat",
+        "MP4 (H.264 &mdash; WebCodecs)",
+        "WebM (MediaRecorder fallback)",
+        "Auto (10&ndash;26 Mbps)",
+        "High (16&ndash;40 Mbps)",
     ):
         assert label in index_html
+    assert "Mp4Muxer" in app_js
+    assert "VideoEncoder" in app_js
+    assert "VideoFrame" in app_js
+    assert "webcodecs-mp4" in app_js
     assert "contextmenu" in app_js
     assert "prefetchForStride" in app_js
     assert "uploadMeasurementLines" in renderer_js
@@ -209,6 +218,7 @@ import {{
   computeVideoBitrate,
   getAvailableVideoFormats,
   pickVideoMimeType,
+  pickWebCodecsH264Config,
   resolveExportDimensions,
 }} from {export_url!r};
 
@@ -295,7 +305,40 @@ const gpuClamp = resolveExportDimensions("4k", "png", 800, 600, {{ maxWidth: 204
 assert.equal(gpuClamp.clamped, true);
 assert.ok(gpuClamp.width <= 2048 && gpuClamp.height <= 2048);
 
-assert.ok(computeVideoBitrate(1920, 1080, "high") > computeVideoBitrate(1920, 1080, "auto"));
+// HD/QHD bitrate tiers for crisp molecular rendering
+assert.equal(computeVideoBitrate(1280, 720, "auto"), 10_000_000);
+assert.equal(computeVideoBitrate(1280, 720, "high"), 16_000_000);
+assert.equal(computeVideoBitrate(1920, 1080, "auto"), 18_000_000);
+assert.equal(computeVideoBitrate(1920, 1080, "high"), 28_000_000);
+assert.equal(computeVideoBitrate(2560, 1440, "auto"), 26_000_000);
+assert.equal(computeVideoBitrate(2560, 1440, "high"), 40_000_000);
+
+// 4b. pickWebCodecsH264Config: L4.2 for <=1080p, L5.1 for >1080p, prefer-software fallback
+const seen1080 = [];
+const wc1080 = await pickWebCodecsH264Config(1920, 1080, 30, 18_000_000, async (cfg) => {{
+  seen1080.push(cfg);
+  return {{ supported: cfg.codec === "avc1.64002A" && cfg.hardwareAcceleration === "no-preference", config: cfg }};
+}});
+assert.ok(wc1080);
+assert.equal(wc1080.codec, "avc1.64002A");
+assert.equal(wc1080.hardwareAcceleration, "no-preference");
+assert.deepEqual(wc1080.config.avc, {{ format: "avc" }});
+assert.equal(wc1080.config.bitrateMode, "variable");
+assert.equal(wc1080.config.latencyMode, "quality");
+assert.equal(seen1080.length, 1);
+
+const wcBigSw = await pickWebCodecsH264Config(2560, 1440, 30, 26_000_000, async (cfg) => {{
+  const ok = cfg.codec === "avc1.4D0033" && cfg.hardwareAcceleration === "prefer-software";
+  return {{ supported: ok, config: cfg }};
+}});
+assert.ok(wcBigSw);
+assert.equal(wcBigSw.codec, "avc1.4D0033");
+assert.equal(wcBigSw.hardwareAcceleration, "prefer-software");
+assert.equal(wcBigSw.config.width, 2560);
+assert.equal(wcBigSw.config.height, 1440);
+
+const wcNone = await pickWebCodecsH264Config(1920, 1080, 30, 18_000_000, async () => ({{ supported: false }}));
+assert.equal(wcNone, null);
 
 // 5. composeExportCanvas with mock 2D context
 const calls = [];
@@ -344,6 +387,184 @@ assert.ok(texts.some((t) => t.includes("Frame 7 | t = 700")));
         check=False,
     )
     assert proc.returncode == 0, f"SPEC 04 export.js test failed:\n{proc.stdout}\n{proc.stderr}"
+
+
+def test_web_mp4muxer_iso_bmff_structure() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not found in PATH")
+
+    muxer_url = (WEB_DIR / "mp4muxer.js").resolve().as_uri()
+    script = f"""
+import assert from "node:assert/strict";
+import {{ Mp4Muxer }} from {muxer_url!r};
+
+function readType(bytes, offset) {{
+  return String.fromCharCode(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
+}}
+
+function parseBoxes(bytes, start, end) {{
+  const out = [];
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let pos = start;
+  while (pos < end) {{
+    assert.ok(pos + 8 <= end, `Truncated box header at ${{pos}}`);
+    const size = dv.getUint32(pos, false);
+    const type = readType(bytes, pos + 4);
+    assert.ok(size >= 8 && pos + size <= end, `Invalid box ${{type}} size ${{size}} at ${{pos}} (end=${{end}})`);
+    out.push({{ type, offset: pos, size, dataStart: pos + 8, end: pos + size }});
+    pos += size;
+  }}
+  assert.equal(pos, end, "Boxes did not exactly tile parent range");
+  return out;
+}}
+
+function findBox(list, type) {{
+  const found = list.find((b) => b.type === type);
+  assert.ok(found, `Missing ISO BMFF box '${{type}}'`);
+  return found;
+}}
+
+// Build synthetic 30-frame 30 FPS MP4 (exact duration 1000 ms)
+const width = 1280;
+const height = 720;
+const fps = 30;
+const frameCount = 30;
+const fakeAvccDesc = new Uint8Array([0x01, 0x64, 0x00, 0x2a, 0xff, 0xe1, 0x00, 0x04, 0x67, 0x64, 0x00, 0x2a, 0x01, 0x00, 0x02, 0x68, 0xee]);
+
+const muxer = new Mp4Muxer({{ width, height, fps, description: fakeAvccDesc }});
+const expectedSamples = [];
+for (let i = 0; i < frameCount; i++) {{
+  const len = 12 + (i % 7) * 5;
+  const sample = new Uint8Array(len);
+  const sdv = new DataView(sample.buffer);
+  sdv.setUint32(0, len - 4, false); // AVCC length prefix
+  sample[4] = i % 15 === 0 ? 0x65 : 0x41;
+  for (let j = 5; j < len; j++) {{
+    sample[j] = (i * 31 + j * 7) & 0xff;
+  }}
+  expectedSamples.push(sample);
+  muxer.addSample(sample, i % 15 === 0);
+}}
+assert.equal(muxer.sampleCount, frameCount);
+
+const mp4 = muxer.finalize();
+const dv = new DataView(mp4.buffer, mp4.byteOffset, mp4.byteLength);
+
+// Top-level boxes: ftyp, mdat, moov
+const top = parseBoxes(mp4, 0, mp4.byteLength);
+assert.deepEqual(top.map((b) => b.type), ["ftyp", "mdat", "moov"]);
+
+const ftyp = top[0];
+assert.equal(readType(mp4, ftyp.dataStart), "isom");
+assert.equal(dv.getUint32(ftyp.dataStart + 4, false), 0x200);
+const brands = [
+  readType(mp4, ftyp.dataStart + 8),
+  readType(mp4, ftyp.dataStart + 12),
+  readType(mp4, ftyp.dataStart + 16),
+  readType(mp4, ftyp.dataStart + 20),
+];
+assert.deepEqual(brands, ["isom", "iso2", "avc1", "mp41"]);
+
+const mdat = top[1];
+assert.equal(mdat.dataStart, ftyp.size + 8);
+
+const moovChildren = parseBoxes(mp4, top[2].dataStart, top[2].end);
+const mvhd = findBox(moovChildren, "mvhd");
+assert.equal(mp4[mvhd.dataStart], 0); // version 0
+assert.equal(dv.getUint32(mvhd.dataStart + 12, false), 1000); // timescale
+assert.equal(dv.getUint32(mvhd.dataStart + 16, false), 1000); // exact 1000 ms duration
+assert.equal(dv.getUint32(mvhd.dataStart + 96, false), 2); // next_track_ID
+
+const trak = findBox(moovChildren, "trak");
+const trakChildren = parseBoxes(mp4, trak.dataStart, trak.end);
+const tkhd = findBox(trakChildren, "tkhd");
+assert.equal(dv.getUint32(tkhd.dataStart, false), 0x00000003); // v0 + flags 3
+assert.equal(dv.getUint32(tkhd.dataStart + 12, false), 1); // track_ID
+assert.equal(dv.getUint32(tkhd.dataStart + 20, false), 1000); // duration
+assert.equal(dv.getUint32(tkhd.dataStart + 76, false), width << 16);
+assert.equal(dv.getUint32(tkhd.dataStart + 80, false), height << 16);
+
+const mdia = findBox(trakChildren, "mdia");
+const mdiaChildren = parseBoxes(mp4, mdia.dataStart, mdia.end);
+const mdhd = findBox(mdiaChildren, "mdhd");
+assert.equal(dv.getUint32(mdhd.dataStart + 12, false), 30000); // fps * 1000
+assert.equal(dv.getUint32(mdhd.dataStart + 16, false), 30000); // sampleCount * 1000
+
+const hdlr = findBox(mdiaChildren, "hdlr");
+assert.equal(readType(mp4, hdlr.dataStart + 8), "vide");
+
+const minf = findBox(mdiaChildren, "minf");
+const minfChildren = parseBoxes(mp4, minf.dataStart, minf.end);
+assert.equal(dv.getUint32(findBox(minfChildren, "vmhd").dataStart, false), 1);
+const dinf = findBox(minfChildren, "dinf");
+const dref = findBox(parseBoxes(mp4, dinf.dataStart, dinf.end), "dref");
+const urlBox = findBox(parseBoxes(mp4, dref.dataStart + 8, dref.end), "url ");
+assert.equal(dv.getUint32(urlBox.dataStart, false), 1);
+
+const stbl = findBox(minfChildren, "stbl");
+const stblChildren = parseBoxes(mp4, stbl.dataStart, stbl.end);
+
+// stsd -> avc1 -> avcC
+const stsd = findBox(stblChildren, "stsd");
+assert.equal(dv.getUint32(stsd.dataStart + 4, false), 1);
+const avc1 = findBox(parseBoxes(mp4, stsd.dataStart + 8, stsd.end), "avc1");
+assert.equal(dv.getUint16(avc1.dataStart + 24, false), width);
+assert.equal(dv.getUint16(avc1.dataStart + 26, false), height);
+assert.equal(dv.getUint16(avc1.dataStart + 74, false), 24);
+const avcC = findBox(parseBoxes(mp4, avc1.dataStart + 78, avc1.end), "avcC");
+assert.deepEqual(mp4.subarray(avcC.dataStart, avcC.end), fakeAvccDesc);
+
+// stts: single entry (30, 1000)
+const stts = findBox(stblChildren, "stts");
+assert.equal(dv.getUint32(stts.dataStart + 4, false), 1);
+assert.equal(dv.getUint32(stts.dataStart + 8, false), frameCount);
+assert.equal(dv.getUint32(stts.dataStart + 12, false), 1000);
+
+// stss: 1-based keyframes [1, 16]
+const stss = findBox(stblChildren, "stss");
+assert.equal(dv.getUint32(stss.dataStart + 4, false), 2);
+assert.equal(dv.getUint32(stss.dataStart + 8, false), 1);
+assert.equal(dv.getUint32(stss.dataStart + 12, false), 16);
+
+// stsc: (1, 1, 1)
+const stsc = findBox(stblChildren, "stsc");
+assert.equal(dv.getUint32(stsc.dataStart + 4, false), 1);
+assert.equal(dv.getUint32(stsc.dataStart + 8, false), 1);
+assert.equal(dv.getUint32(stsc.dataStart + 12, false), 1);
+assert.equal(dv.getUint32(stsc.dataStart + 16, false), 1);
+
+// stsz + stco: exact lengths and exact byte-for-byte offsets inside mdat
+const stsz = findBox(stblChildren, "stsz");
+assert.equal(dv.getUint32(stsz.dataStart + 4, false), 0);
+assert.equal(dv.getUint32(stsz.dataStart + 8, false), frameCount);
+
+const stco = findBox(stblChildren, "stco");
+assert.equal(dv.getUint32(stco.dataStart + 4, false), frameCount);
+
+for (let i = 0; i < frameCount; i++) {{
+  const sampleSize = dv.getUint32(stsz.dataStart + 12 + i * 4, false);
+  const offset = dv.getUint32(stco.dataStart + 8 + i * 4, false);
+  assert.equal(sampleSize, expectedSamples[i].byteLength);
+  assert.ok(offset >= mdat.dataStart && offset + sampleSize <= mdat.end);
+  assert.deepEqual(mp4.subarray(offset, offset + sampleSize), expectedSamples[i]);
+}}
+
+// Validation errors
+const emptyMuxer = new Mp4Muxer({{ width: 640, height: 360, fps: 30, description: fakeAvccDesc }});
+assert.throws(() => emptyMuxer.finalize());
+const noDescMuxer = new Mp4Muxer({{ width: 640, height: 360, fps: 30 }});
+noDescMuxer.addSample(new Uint8Array([1, 2, 3, 4]), true);
+assert.throws(() => noDescMuxer.finalize());
+"""
+    proc = subprocess.run(
+        [node, "--input-type=module"],
+        input=script,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Mp4Muxer test failed:\n{proc.stdout}\n{proc.stderr}"
 
 
 def test_web_spec03b_measurements_camera_and_prefs() -> None:

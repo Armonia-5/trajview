@@ -281,9 +281,9 @@
         <label class="field-row">
           <span>Format</span>
           <select id="vidFormat">
-            <option value="auto" selected>Auto</option>
-            <option value="mp4">MP4 (H.264)</option>
-            <option value="webm">WebM (VP9/VP8)</option>
+            <option value="auto" selected>Auto (MP4 WebCodecs)</option>
+            <option value="mp4">MP4 (H.264 &mdash; WebCodecs)</option>
+            <option value="webm">WebM (MediaRecorder fallback)</option>
           </select>
         </label>
         <div id="videoFormatInfo" class="note">Codec: detecting...</div>
@@ -318,8 +318,8 @@
         <label class="field-row">
           <span>Bitrate</span>
           <select id="vidBitrate">
-            <option value="auto" selected>Auto (6&ndash;10 Mbps)</option>
-            <option value="high">High (10&ndash;16 Mbps)</option>
+            <option value="auto" selected>Auto (10&ndash;26 Mbps)</option>
+            <option value="high">High (16&ndash;40 Mbps)</option>
           </select>
         </label>
         <label class="check-row">
