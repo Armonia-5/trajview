@@ -118,13 +118,33 @@ export class FrameCache {
     }
   }
 
-  async fetchSingle(index, { debounceMs = 0 } = {}) {
+  async fetchSingle(index, { debounceMs = 0, signal = null } = {}) {
     if (index < 0 || index >= this.nFrames) {
       throw new Error(`Frame index ${index} out of range`);
     }
     const cached = this.getCached(index);
     if (cached) {
       return cached;
+    }
+
+    if (signal && signal.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
+
+    if (signal) {
+      const res = await fetch(`/api/frame/${index}`, {
+        cache: "no-store",
+        signal,
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} fetching frame ${index}`);
+      }
+      const buf = await res.arrayBuffer();
+      const frame = decodeTVF1(buf);
+      this.put(frame);
+      this.lastError = null;
+      if (this.onUpdate) this.onUpdate();
+      return frame;
     }
 
     this.cancelSingleFetch();
@@ -163,26 +183,26 @@ export class FrameCache {
   }
 
   /**
-   * Fetch a contiguous strided TVB1 batch starting at `start` (always >= 0).
+   * Fetch a contiguous strided TVB1 batch and return the decoded frames array.
    */
-  async fetchBatch(start, count, stride) {
-    if (this.nFrames === 0 || start >= this.nFrames) return 0;
+  async fetchBatchFrames(start, count, stride, { signal = null } = {}) {
+    if (this.nFrames === 0 || start >= this.nFrames) return [];
+    if (signal && signal.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
     const clampedStart = Math.max(0, start | 0);
     const clampedStride = Math.max(1, stride | 0);
     const clampedCount = Math.max(1, Math.min(MAX_BATCH_FRAMES, count | 0));
-    const key = `${clampedStart}:${clampedCount}:${clampedStride}`;
-    if (this.activePrefetches.has(key)) {
-      return 0;
-    }
+    const url = `/api/frames?start=${clampedStart}&count=${clampedCount}&stride=${clampedStride}`;
 
-    this.activePrefetches.add(key);
     this.inFlightBatches++;
     if (this.onUpdate) this.onUpdate();
     try {
-      const url = `/api/frames?start=${clampedStart}&count=${clampedCount}&stride=${clampedStride}`;
-      const res = await fetch(url, { cache: "no-store" });
+      const res = await fetch(url, { cache: "no-store", signal: signal || undefined });
       if (!res.ok) {
-        throw new Error(`HTTP ${res.status} fetching batch (${clampedStart}, ${clampedCount}, ${clampedStride})`);
+        throw new Error(
+          `HTTP ${res.status} fetching batch (${clampedStart}, ${clampedCount}, ${clampedStride})`,
+        );
       }
       const buf = await res.arrayBuffer();
       const frames = decodeTVB1(buf);
@@ -190,14 +210,43 @@ export class FrameCache {
         this.put(frames[i]);
       }
       this.lastError = null;
-      return frames.length;
+      return frames;
     } catch (err) {
-      this.lastError = String(err);
+      if (!(err && err.name === "AbortError")) {
+        this.lastError = String(err);
+      }
       throw err;
     } finally {
-      this.activePrefetches.delete(key);
       this.inFlightBatches = Math.max(0, this.inFlightBatches - 1);
       if (this.onUpdate) this.onUpdate();
+    }
+  }
+
+  /**
+   * Fetch a contiguous strided TVB1 batch starting at `start` (always >= 0).
+   */
+  async fetchBatch(start, count, stride, { signal = null } = {}) {
+    if (this.nFrames === 0 || start >= this.nFrames) return 0;
+    const clampedStart = Math.max(0, start | 0);
+    const clampedStride = Math.max(1, stride | 0);
+    const clampedCount = Math.max(1, Math.min(MAX_BATCH_FRAMES, count | 0));
+    const key = `${clampedStart}:${clampedCount}:${clampedStride}`;
+    if (!signal && this.activePrefetches.has(key)) {
+      return 0;
+    }
+
+    if (!signal) {
+      this.activePrefetches.add(key);
+    }
+    try {
+      const frames = await this.fetchBatchFrames(clampedStart, clampedCount, clampedStride, {
+        signal,
+      });
+      return frames.length;
+    } finally {
+      if (!signal) {
+        this.activePrefetches.delete(key);
+      }
     }
   }
 

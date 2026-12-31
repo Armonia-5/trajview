@@ -13,9 +13,12 @@ export const VIDEO_PRESETS = {
   "1080p": { id: "1080p", label: "1920\u00d71080", width: 1920, height: 1080 },
 };
 
+export const EXPORT_PREFETCH_BUDGET_BYTES = 48 * 1024 * 1024;
+
 const VIDEO_MIME_CANDIDATES = [
-  { mimeType: "video/mp4;codecs=avc1.42E01E", extension: "mp4", label: "MP4 (H.264)" },
-  { mimeType: "video/mp4;codecs=h264", extension: "mp4", label: "MP4 (H.264)" },
+  { mimeType: "video/mp4;codecs=avc1.64002A", extension: "mp4", label: "MP4 (H.264 High L4.2)" },
+  { mimeType: "video/mp4;codecs=avc1.42E02A", extension: "mp4", label: "MP4 (H.264 Baseline L4.2)" },
+  { mimeType: "video/mp4;codecs=avc1", extension: "mp4", label: "MP4 (H.264)" },
   { mimeType: "video/mp4", extension: "mp4", label: "MP4" },
   { mimeType: "video/webm;codecs=vp9", extension: "webm", label: "WebM (VP9)" },
   { mimeType: "video/webm;codecs=vp8", extension: "webm", label: "WebM (VP8)" },
@@ -107,24 +110,41 @@ export function buildExportFrameList(start, end, stride, totalFrames, fps = 30) 
   };
 }
 
+function _resolveMimeChecker(isTypeSupported) {
+  if (typeof isTypeSupported === "function") {
+    return isTypeSupported;
+  }
+  if (
+    typeof globalThis !== "undefined" &&
+    typeof globalThis.MediaRecorder !== "undefined" &&
+    typeof globalThis.MediaRecorder.isTypeSupported === "function"
+  ) {
+    return (mime) => globalThis.MediaRecorder.isTypeSupported(mime);
+  }
+  return null;
+}
+
 /**
- * Negotiate best supported MediaRecorder MIME type (MP4 H.264 preferred, WebM fallback).
+ * Negotiate best supported MediaRecorder MIME type (HD-capable MP4 H.264 preferred, WebM fallback).
+ * Supports explicit preferredFormat: "auto" | "mp4" | "webm".
  */
-export function pickVideoMimeType(isTypeSupported = null) {
-  let checker = isTypeSupported;
-  if (typeof checker !== "function") {
-    if (
-      typeof globalThis !== "undefined" &&
-      typeof globalThis.MediaRecorder !== "undefined" &&
-      typeof globalThis.MediaRecorder.isTypeSupported === "function"
-    ) {
-      checker = (mime) => globalThis.MediaRecorder.isTypeSupported(mime);
-    } else {
-      return null;
-    }
+export function pickVideoMimeType(isTypeSupported = null, preferredFormat = "auto") {
+  let checkerArg = isTypeSupported;
+  let format = preferredFormat;
+  if (typeof isTypeSupported === "string") {
+    format = isTypeSupported;
+    checkerArg = null;
+  }
+  const checker = _resolveMimeChecker(checkerArg);
+  if (!checker) {
+    return null;
   }
 
+  const wanted = format === "mp4" || format === "webm" ? format : "auto";
   for (const candidate of VIDEO_MIME_CANDIDATES) {
+    if (wanted !== "auto" && candidate.extension !== wanted) {
+      continue;
+    }
     try {
       if (checker(candidate.mimeType)) {
         return { ...candidate };
@@ -134,6 +154,36 @@ export function pickVideoMimeType(isTypeSupported = null) {
     }
   }
   return null;
+}
+
+/**
+ * Probe available video export format choices for the UI selector.
+ */
+export function getAvailableVideoFormats(isTypeSupported = null) {
+  const checker = _resolveMimeChecker(isTypeSupported);
+  if (!checker) {
+    return { auto: null, mp4: null, webm: null };
+  }
+  return {
+    auto: pickVideoMimeType(checker, "auto"),
+    mp4: pickVideoMimeType(checker, "mp4"),
+    webm: pickVideoMimeType(checker, "webm"),
+  };
+}
+
+/**
+ * Return true if preloading `frameCount` frames fits safely within `budgetBytes`.
+ */
+export function canPreloadExportFrames(
+  frameCount,
+  estimatedFrameBytes,
+  budgetBytes = EXPORT_PREFETCH_BUDGET_BYTES,
+) {
+  const count = Math.max(0, Math.floor(Number(frameCount) || 0));
+  if (count === 0) return true;
+  const perFrame = Math.max(0, Number(estimatedFrameBytes) || 0);
+  if (perFrame === 0) return true;
+  return count * perFrame <= Math.max(0, Number(budgetBytes) || 0);
 }
 
 /**

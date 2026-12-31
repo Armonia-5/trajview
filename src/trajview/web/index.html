@@ -278,7 +278,15 @@
       </div>
 
       <div id="exportPaneVideo" class="modal-pane hidden">
-        <div id="videoFormatInfo" class="note">Format: detecting...</div>
+        <label class="field-row">
+          <span>Format</span>
+          <select id="vidFormat">
+            <option value="auto" selected>Auto</option>
+            <option value="mp4">MP4 (H.264)</option>
+            <option value="webm">WebM (VP9/VP8)</option>
+          </select>
+        </label>
+        <div id="videoFormatInfo" class="note">Codec: detecting...</div>
         <div class="field-row">
           <span>Start frame</span>
           <div class="inline-num">

@@ -168,6 +168,7 @@ def test_web_ui_fixes_markers() -> None:
         "Transparent background",
         "Save PNG",
         "Export Video",
+        "vidFormat",
     ):
         assert label in index_html
     assert "contextmenu" in app_js
@@ -175,6 +176,10 @@ def test_web_ui_fixes_markers() -> None:
     assert "uploadMeasurementLines" in renderer_js
     assert "renderForExport" in renderer_js
     assert "blendFuncSeparate" in renderer_js
+    assert "requestData" in app_js
+    assert "AbortController" in app_js
+    assert "recorder.pause(" not in app_js
+    assert "avc1.64002A" in (WEB_DIR / "export.js").read_text(encoding="utf-8")
     assert "gl.disable(gl.BLEND)" in renderer_js
     assert "gl.depthMask(true)" in renderer_js
     assert "gl.frontFace(gl.CCW)" in renderer_js
@@ -190,10 +195,13 @@ def test_web_spec04_export_module() -> None:
     script = f"""
 import assert from "node:assert/strict";
 import {{
+  EXPORT_PREFETCH_BUDGET_BYTES,
   buildExportFilename,
   buildExportFrameList,
+  canPreloadExportFrames,
   composeExportCanvas,
   computeVideoBitrate,
+  getAvailableVideoFormats,
   pickVideoMimeType,
   resolveExportDimensions,
 }} from {export_url!r};
@@ -217,16 +225,43 @@ assert.equal(clamped.stride, 1);
 
 assert.deepEqual(buildExportFrameList(0, 10, 1, 0, 30).frames, []);
 
-// 2. pickVideoMimeType: MP4 preference, WebM fallback, null if unsupported
-const mp4Pick = pickVideoMimeType((m) => m.includes("avc1") || m.includes("vp9"));
-assert.equal(mp4Pick.extension, "mp4");
-assert.equal(mp4Pick.mimeType, "video/mp4;codecs=avc1.42E01E");
+// 2. pickVideoMimeType: HD H.264 priority, WebM fallback, explicit format selection, null if unsupported
+const mp4HighPick = pickVideoMimeType(
+  (m) => m.includes("avc1.42E01E") || m.includes("avc1.64002A") || m.includes("vp9"),
+);
+assert.equal(mp4HighPick.extension, "mp4");
+assert.equal(mp4HighPick.mimeType, "video/mp4;codecs=avc1.64002A");
+
+const mp4BasePick = pickVideoMimeType((m) => m.includes("avc1.42E02A") || m.includes("vp9"));
+assert.equal(mp4BasePick.mimeType, "video/mp4;codecs=avc1.42E02A");
+
+// SD-only Level 3.0 avc1.42E01E must NOT be selected
+const noSdPick = pickVideoMimeType((m) => m === "video/mp4;codecs=avc1.42E01E" || m.includes("vp9"));
+assert.equal(noSdPick.extension, "webm");
+assert.equal(noSdPick.mimeType, "video/webm;codecs=vp9");
 
 const webmPick = pickVideoMimeType((m) => m.includes("vp9"));
 assert.equal(webmPick.extension, "webm");
 assert.equal(webmPick.mimeType, "video/webm;codecs=vp9");
 
+// Explicit preferred format ("auto" | "mp4" | "webm")
+const bothChecker = (m) => m.includes("avc1.64002A") || m.includes("vp8");
+assert.equal(pickVideoMimeType(bothChecker, "auto").extension, "mp4");
+assert.equal(pickVideoMimeType(bothChecker, "mp4").extension, "mp4");
+assert.equal(pickVideoMimeType(bothChecker, "webm").mimeType, "video/webm;codecs=vp8");
+assert.equal(pickVideoMimeType((m) => m.includes("vp9"), "mp4"), null);
+
+const avail = getAvailableVideoFormats(bothChecker);
+assert.equal(avail.mp4.mimeType, "video/mp4;codecs=avc1.64002A");
+assert.equal(avail.webm.mimeType, "video/webm;codecs=vp8");
+assert.equal(avail.auto.extension, "mp4");
+
 assert.equal(pickVideoMimeType(() => false), null);
+
+// Preload budget check (48 MiB)
+assert.equal(EXPORT_PREFETCH_BUDGET_BYTES, 48 * 1024 * 1024);
+assert.equal(canPreloadExportFrames(1000, 3000), true);
+assert.equal(canPreloadExportFrames(20000, 4096), false);
 
 // 3. buildExportFilename: strip extension & sanitize unsafe chars
 assert.equal(
