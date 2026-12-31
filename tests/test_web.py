@@ -176,8 +176,14 @@ def test_web_ui_fixes_markers() -> None:
     assert "uploadMeasurementLines" in renderer_js
     assert "renderForExport" in renderer_js
     assert "blendFuncSeparate" in renderer_js
-    assert "requestData" in app_js
+    assert "document.body.appendChild(exportCanvas)" in app_js
+    assert "removeChild(exportCanvas)" in app_js
+    assert 'exportCanvas.getContext("2d", { alpha: false })' in app_js
+    assert "nextAnimationFrameAbortable" in app_js
+    assert "requestAnimationFrame" in app_js
+    assert "[TrajView Export]" in app_js
     assert "AbortController" in app_js
+    assert "recorder.requestData(" not in app_js
     assert "recorder.pause(" not in app_js
     assert "avc1.64002A" in (WEB_DIR / "export.js").read_text(encoding="utf-8")
     assert "gl.disable(gl.BLEND)" in renderer_js

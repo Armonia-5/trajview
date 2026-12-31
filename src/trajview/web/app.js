@@ -1597,6 +1597,27 @@ function sleepAbortable(ms, signal) {
   });
 }
 
+function nextAnimationFrameAbortable(signal) {
+  if (signal && signal.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    let rafId = 0;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (rafId) cancelAnimationFrame(rafId);
+      if (signal) signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    rafId = requestAnimationFrame(finish);
+    if (signal) {
+      signal.addEventListener("abort", finish, { once: true });
+    }
+  });
+}
+
 function waitWithTimeout(promise, timeoutMs) {
   return new Promise((resolve) => {
     let timer = null;
@@ -1680,7 +1701,11 @@ async function runVideoExport() {
   const exportCanvas = document.createElement("canvas");
   exportCanvas.width = dims.width;
   exportCanvas.height = dims.height;
-  const ctx = exportCanvas.getContext("2d");
+  // Mount visibly to the compositor (never display:none or visibility:hidden) so Chromium/Edge
+  // actually emits frames from captureStream(fps) to MediaRecorder.
+  exportCanvas.style.cssText =
+    "position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.01;pointer-events:none;z-index:-1;";
+  const ctx = exportCanvas.getContext("2d", { alpha: false });
   if (!ctx || typeof exportCanvas.captureStream !== "function") {
     showBanner("Browser does not support canvas.captureStream() for video export.", 5000);
     return;
@@ -1700,7 +1725,51 @@ async function runVideoExport() {
   let recorder = null;
   let recorderError = null;
   let stopPromise = null;
+  let framesEncoded = 0;
+  let canvasConnected = false;
+  let diagLogged = false;
   const chunks = [];
+
+  const logExportDiag = (extra = {}) => {
+    if (diagLogged) return;
+    diagLogged = true;
+    const totalBytes = chunks.reduce((acc, c) => acc + c.size, 0);
+    console.info("[TrajView Export]", {
+      mimeType: mime.mimeType,
+      resolution: `${dims.width}x${dims.height}`,
+      framesEncoded,
+      chunksCount: chunks.length,
+      totalBytes,
+      canvasConnected,
+      ...extra,
+    });
+  };
+
+  const renderFrameToExportCanvas = (frame) => {
+    displayFrame(frame);
+    const labels = includeLabels ? collectProjectedLabels(dims.width, dims.height) : [];
+    const frameInfo = { index: frame.index, timestep: frame.timestep };
+    state.renderer.renderForExport(
+      state.camera,
+      dims.width,
+      dims.height,
+      { transparentBackground: false },
+      (glCanvas, meta) => {
+        composeExportCanvas(ctx, glCanvas, meta.width, meta.height, {
+          axisLabels: meta.axisLabels,
+          includeLabels,
+          labels,
+          includeTimestamp,
+          frameInfo,
+          isLightTheme: state.theme === "light",
+          transparentBackground: false,
+        });
+      },
+    );
+  };
+
+  document.body.appendChild(exportCanvas);
+  canvasConnected = Boolean(exportCanvas.isConnected);
 
   setExportUiLocked(true);
   ui.vidProgressWrap.classList.remove("hidden");
@@ -1753,17 +1822,41 @@ async function runVideoExport() {
       }
     }
 
-    // Phase 2: Encode smoothly from RAM without pausing/resuming MediaRecorder.
+    // Prime opaque background and commit frame 0 BEFORE captureStream(fps) and recorder.start().
+    ctx.fillStyle = state.theme === "light" ? "#f8f9fa" : "#11161d";
+    ctx.fillRect(0, 0, dims.width, dims.height);
+
+    const firstIdx = plan.frames[0];
+    let firstFrame = preloadedFrames.get(firstIdx) || state.cache.getCached(firstIdx);
+    if (!firstFrame) {
+      firstFrame = await state.cache.fetchSingle(firstIdx, { signal });
+    }
+    if (state.exportCancelRequested || signal.aborted) {
+      ui.vidProgressText.textContent = "Export cancelled.";
+      return;
+    }
+    renderFrameToExportCanvas(firstFrame);
+    await nextAnimationFrameAbortable(signal);
+    if (state.exportCancelRequested || signal.aborted) {
+      ui.vidProgressText.textContent = "Export cancelled.";
+      return;
+    }
+
+    // Phase 2: Capture from compositor-mounted canvas at explicit fps and encode without pausing.
     ui.vidProgressText.textContent = `Starting ${mime.label} encoder...`;
     stream = exportCanvas.captureStream(fps);
     state.activeStream = stream;
     const track = stream.getVideoTracks()[0] || null;
     const bps = computeVideoBitrate(dims.width, dims.height, bitrate);
 
-    recorder = new MediaRecorder(stream, {
-      mimeType: mime.mimeType,
-      videoBitsPerSecond: bps,
-    });
+    try {
+      recorder = new MediaRecorder(stream, {
+        mimeType: mime.mimeType,
+        videoBitsPerSecond: bps,
+      });
+    } catch {
+      recorder = new MediaRecorder(stream, { mimeType: mime.mimeType });
+    }
     state.activeRecorder = recorder;
 
     let resolveStop = () => {};
@@ -1811,26 +1904,10 @@ async function runVideoExport() {
         break;
       }
 
-      displayFrame(frame);
-      const labels = includeLabels ? collectProjectedLabels(dims.width, dims.height) : [];
-      const frameInfo = { index: frame.index, timestep: frame.timestep };
-      state.renderer.renderForExport(
-        state.camera,
-        dims.width,
-        dims.height,
-        { transparentBackground: false },
-        (glCanvas, meta) => {
-          composeExportCanvas(ctx, glCanvas, meta.width, meta.height, {
-            axisLabels: meta.axisLabels,
-            includeLabels,
-            labels,
-            includeTimestamp,
-            frameInfo,
-            isLightTheme: state.theme === "light",
-            transparentBackground: false,
-          });
-        },
-      );
+      if (i > 0) {
+        renderFrameToExportCanvas(frame);
+      }
+      framesEncoded++;
 
       if (track && typeof track.requestFrame === "function") {
         try {
@@ -1844,6 +1921,11 @@ async function runVideoExport() {
       ui.vidProgressBar.style.width = `${pct.toFixed(1)}%`;
       ui.vidProgressText.textContent = `Encoding frame ${i + 1} / ${total} (#${idx})`;
 
+      // Wait at least one animation frame so the compositor commits this frame to the video track.
+      await nextAnimationFrameAbortable(signal);
+      if (state.exportCancelRequested || signal.aborted || recorderError) {
+        break;
+      }
       nextDeadline += frameIntervalMs;
       const waitMs = Math.max(0, nextDeadline - performance.now());
       await sleepAbortable(waitMs, signal);
@@ -1854,15 +1936,21 @@ async function runVideoExport() {
       return;
     }
 
-    // Shielded finalization with requestData + 3000 ms timeout against muxer stalls.
-    let timedOut = false;
+    // Brief hold + rAF after the last frame so the encoder flushes trailing frames on stop().
     if (recorder && recorder.state !== "inactive" && !recorderError) {
       ui.vidProgressText.textContent = "Finalizing video...";
-      try {
-        recorder.requestData();
-      } catch {
-        // Ignore if browser rejects requestData right before stop.
+      const holdMs = Math.max(120, Math.round(1000 / fps));
+      await sleepAbortable(holdMs, signal);
+      await nextAnimationFrameAbortable(signal);
+      if (state.exportCancelRequested || signal.aborted) {
+        ui.vidProgressText.textContent = "Export cancelled.";
+        return;
       }
+    }
+
+    // Shielded finalization: stop() directly with 3000 ms timeout against muxer stalls.
+    let timedOut = false;
+    if (recorder && recorder.state !== "inactive" && !recorderError) {
       try {
         recorder.stop();
       } catch (err) {
@@ -1873,8 +1961,15 @@ async function runVideoExport() {
       }
     }
 
-    const hint = mime.extension === "mp4" ? " Try switching Format to WebM (VP9/VP8)." : "";
+    canvasConnected = Boolean(exportCanvas.isConnected);
+    const chosenFormat = ui.vidFormat.value || "auto";
+    const hint =
+      mime.extension === "mp4" || chosenFormat === "auto"
+        ? " Try switching Format to WebM (VP9/VP8)."
+        : "";
+
     if (recorderError) {
+      logExportDiag({ error: recorderError });
       const msg = `Video encoding error (${mime.label}): ${recorderError}.${hint}`;
       ui.vidProgressText.textContent = msg;
       ui.vidProgressText.classList.add("warn");
@@ -1884,15 +1979,18 @@ async function runVideoExport() {
 
     const blob = chunks.length > 0 ? new Blob(chunks, { type: mime.mimeType }) : null;
     if (!blob || blob.size === 0) {
+      logExportDiag({ timedOut, empty: true });
+      const diag = `[chunksCount=${chunks.length}, canvasConnected=${canvasConnected}]`;
       const reason = timedOut
-        ? `Finalization timed out after 3s with empty output (${mime.label}).${hint}`
-        : `Encoded video is empty (0 bytes) for ${mime.label}.${hint}`;
+        ? `Finalization timed out after 3s with empty output (${mime.label}) ${diag}.${hint}`
+        : `Encoded video is empty (0 bytes) for ${mime.label} ${diag}.${hint}`;
       ui.vidProgressText.textContent = reason;
       ui.vidProgressText.classList.add("warn");
       showBanner(reason, 6000);
       return;
     }
 
+    logExportDiag({ timedOut });
     const filename = buildExportFilename(state.info?.filename || "trajectory", "video", {
       start: plan.start,
       end: plan.end,
@@ -1911,6 +2009,8 @@ async function runVideoExport() {
       ui.vidProgressText.textContent = "Export cancelled.";
       ui.vidProgressText.classList.remove("warn");
     } else {
+      canvasConnected = Boolean(exportCanvas.isConnected);
+      logExportDiag({ error: err?.message || String(err) });
       const hint = mime.extension === "mp4" ? " Try switching Format to WebM (VP9/VP8)." : "";
       const msg = `Video export error: ${err.message || err}.${hint}`;
       showBanner(msg, 6000);
@@ -1931,6 +2031,9 @@ async function runVideoExport() {
       } catch {
         // Ignore teardown errors
       }
+    }
+    if (exportCanvas.parentNode) {
+      exportCanvas.parentNode.removeChild(exportCanvas);
     }
     preloadedFrames.clear();
     state.activeRecorder = null;
